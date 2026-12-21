@@ -1,6 +1,12 @@
 # 本地验证记录
 
-日期：2026-12-21。版本：package.json `0.1.0`，Git 本地 main 的首次实现提交（可用 `git rev-parse HEAD` 获取准确标识）。工作区 `D:\MyProjects\video-up`。本机 Windows / Node v24.16.0 / npm 11.13.0 / Git 2.54.0.windows.1。
+日期：2026-12-21。版本：package.json `0.1.1`，基线为首次实现提交 `9e45ee8`；当前修复提交可用 `git rev-parse HEAD` 获取准确标识。工作区 `D:\MyProjects\video-up`。本机 Windows / Node v24.16.0 / npm 11.13.0 / Git 2.54.0.windows.1。
+
+## 0.1.1 定向修复
+
+管理 HTML 从 `public/admin.html` 移至 `views/admin.html`；解码后的 Express 路由参数统一匹配管理页并要求 Basic，静态中间件无法再读取该 HTML。GET/HEAD 对 `/admin`、`/admin.html`、`/%61dmin.html`、`/admin%2ehtml` 均验证未授权为 401 且含 Basic challenge、授权后为 200，另验证私有文件路径和双重编码路径不暴露页面。
+
+删除 busboy 1.6.0 不使用的 `limits.headerPairs` 配置，未增加依赖或自定义 multipart 解析器。核对本机锁定版本 `lib/types/multipart.js`：内建头大小上限 16 * 1024 字节、固定对数计数阈值 2000；计数阈值之后的头不再保留，不代表会按对数拒绝整个请求。新增真实 HTTP multipart 回归：60 对额外部分头仍成功，超过内建 16 KiB 的部分头返回 400，失败后无临时文件/额外公开记录。README 已明确这些实际行为。
 
 ## 初始远端核对
 
@@ -13,9 +19,9 @@
 最终 `npm test` 输出：
 
 ```text
-tests 12
+tests 14
 suites 0
-pass 12
+pass 14
 fail 0
 cancelled 0
 skipped 0
@@ -34,6 +40,6 @@ todo 0
 
 ## 未验证与交接
 
-无可用 Linux WSL、Nginx 或 FFmpeg，未接触 VPS/域名/生产配置。尚需独立测试人员核验 Linux 原生依赖安装、systemd/Nginx 配置语法及实效、HTTPS/续期、真实磁盘满/断电环境、真实 H.264/AAC 与 WebM 编码在目标浏览器中的播放拖动，以及管理页 Basic 上传/进度交互。未执行真实 2 GiB 写入；大小边界以缩小配置和 2 GiB 配置上限断言验证。无性能/并发播放负载结论。
+无可用 Linux WSL、Nginx 或 FFmpeg，未接触 VPS/域名/生产配置。尚需独立测试人员核验 Linux 原生依赖安装、systemd/Nginx 配置语法及实效、HTTPS/续期、真实磁盘满/断电环境、完整备份恢复演练、真实 H.264/AAC 与 WebM 编码在目标浏览器中的播放拖动，以及管理页 Basic 上传/进度交互。未执行真实 2 GiB 写入；大小边界以缩小配置和 2 GiB 配置上限断言验证。无性能/并发播放负载结论。
 
 独立测试发现缺陷后继续修复；未获得最终批准前保持仅本地，不 push/PR/发布。原项目代码未选择公开分发许可证，参考项目未复制代码。

@@ -12,6 +12,7 @@ import { fileURLToPath } from 'node:url';
 const MAX = 2 ** 31;
 const idPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
 const publicDir = fileURLToPath(new URL('../public/', import.meta.url));
+const adminPage = fileURLToPath(new URL('../views/admin.html', import.meta.url));
 function problem(status, message) { return Object.assign(new Error(message), { status }); }
 function number(value, fallback, min, max) {
   const n = value === undefined ? fallback : Number(value);
@@ -115,7 +116,12 @@ export function createApp(config, hooks = {}) {
   const find = db.prepare("SELECT * FROM videos WHERE id=? AND state='ready'");
   app.get('/api/videos', (req, res) => res.set('Cache-Control', 'no-store').json(list.all()));
   app.get('/healthz', (req, res) => res.json({ status: 'ok' }));
-  app.get(['/admin', '/admin.html'], auth, (req, res) => res.sendFile(path.join(publicDir, 'admin.html')));
+  // Express decodes route parameters, including encoded letters and dots, before this check.
+  // Keep the page outside the static tree so no static URL can expose it.
+  app.get('/:page', (req, res, next) => {
+    if (!['admin', 'admin.html'].includes(req.params.page.toLowerCase())) return next();
+    auth(req, res, () => res.sendFile(adminPage));
+  });
   app.get('/watch/:id', (req, res) => {
     if (!idPattern.test(req.params.id) || !find.get(req.params.id)) return res.sendStatus(404);
     res.sendFile(path.join(publicDir, 'watch.html'));
@@ -147,7 +153,8 @@ export function createApp(config, hooks = {}) {
     try {
       const space = hooks.statfs ? hooks.statfs(root) : fs.statfsSync(root);
       if (space.bavail * space.bsize < config.minFreeBytes + (Number.isFinite(length) ? length : config.maxBytes)) throw problem(507, 'Insufficient disk space');
-      try { parser = Busboy({ headers: req.headers, preservePath: true, defParamCharset: 'utf8', limits: { files: 1, fields: 0, parts: 2, fileSize: config.maxBytes + 1, headerPairs: 50 } }); }
+      // busboy 1.6.0 uses fixed multipart header limits; headerPairs is not configurable.
+      try { parser = Busboy({ headers: req.headers, preservePath: true, defParamCharset: 'utf8', limits: { files: 1, fields: 0, parts: 2, fileSize: config.maxBytes + 1 } }); }
       catch { throw problem(400, 'Valid multipart/form-data is required'); }
       let seen = false, size = 0, header = Buffer.alloc(0), ext, name;
       const completion = new Promise((resolve, reject) => {

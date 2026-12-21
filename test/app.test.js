@@ -46,6 +46,39 @@ test('configuration fails closed and bounds are exact', () => {
   assert.throws(() => config(dir, { MAX_UPLOAD_BYTES: '2147483649' }));
   assert.equal(config(dir, { MAX_UPLOAD_BYTES: '2147483648' }).maxBytes, 2147483648);
 });
+test('ordinary and encoded admin routes require Basic for GET and HEAD', async t => {
+  const f = await fixture(t);
+  for (const route of ['/admin', '/admin.html', '/%61dmin.html', '/admin%2ehtml']) {
+    for (const method of ['GET', 'HEAD']) {
+      const denied = await fetch(`${f.base}${route}`, { method });
+      assert.equal(denied.status, 401, `${method} ${route}`);
+      assert.match(denied.headers.get('www-authenticate'), /^Basic /);
+      assert.equal(denied.headers.get('cache-control'), 'no-store');
+      assert.ok(!(await denied.text()).includes('<form'));
+      const allowed = await fetch(`${f.base}${route}`, { method, headers: { Authorization: auth } });
+      assert.equal(allowed.status, 200, `${method} ${route}`);
+      assert.equal(allowed.headers.get('cache-control'), 'no-store');
+      if (method === 'GET') assert.match(await allowed.text(), /<form id="upload">/);
+      else assert.equal(await allowed.text(), '');
+    }
+  }
+  assert.equal((await fetch(`${f.base}/views/admin.html`)).status, 404);
+  assert.equal((await fetch(`${f.base}/%2561dmin.html`)).status, 404);
+});
+test('multipart uses busboy built-in header bounds, not a configurable pair limit', async t => {
+  const f = await fixture(t);
+  function multipart(headers) {
+    return Buffer.concat([Buffer.from('--headers\r\nContent-Disposition: form-data; name="video"; filename="sample.mp4"\r\nContent-Type: video/mp4\r\n' + headers + '\r\n'), mp4, Buffer.from('\r\n--headers--\r\n')]);
+  }
+  // busboy 1.6.0 accepts more than fifty part headers within its fixed byte bound.
+  const accepted = await upload(f, multipart('X-Test: value\r\n'.repeat(60)), { 'Content-Type': 'multipart/form-data; boundary=headers' });
+  assert.equal(accepted.status, 201, await accepted.text());
+  const rejected = await upload(f, multipart(`X-Large: ${'x'.repeat(16 * 1024)}\r\n`), { 'Content-Type': 'multipart/form-data; boundary=headers' });
+  assert.equal(rejected.status, 400, await rejected.text());
+  assert.deepEqual(fs.readdirSync(path.join(f.dir, 'staging')), []);
+  assert.equal(fs.readdirSync(path.join(f.dir, 'files')).length, 1);
+  assert.equal((await (await fetch(`${f.base}/api/videos`)).json()).length, 1);
+});
 test('public list, authenticated upload, public range and download, restart and duplicate filenames', async t => {
   const f = await fixture(t);
   assert.deepEqual(await (await fetch(`${f.base}/api/videos`)).json(), []);
