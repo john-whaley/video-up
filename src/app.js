@@ -198,7 +198,17 @@ export function createApp(config, hooks = {}) {
   const list = db.prepare("SELECT id,name,ext,size,created_at FROM videos WHERE state='ready' ORDER BY created_at DESC,id DESC");
   const find = db.prepare("SELECT * FROM videos WHERE id=? AND state='ready'");
   app.get('/api/videos', (req, res) => res.set('Cache-Control', 'no-store').json(list.all()));
+  // Liveness is process-only; readiness verifies the SQLite handle can execute a read.
   app.get('/healthz', (req, res) => res.json({ status: 'ok' }));
+  app.get('/readyz', (req, res) => {
+    try {
+      hooks.readinessQuery?.();
+      db.prepare('SELECT 1').get();
+      res.json({ status: 'ready' });
+    } catch {
+      res.status(503).json({ error: 'Storage unavailable' });
+    }
+  });
   // Express decodes route parameters, including encoded letters and dots, before this check.
   // Keep the page outside the static tree so no static URL can expose it.
   app.get('/:page', (req, res, next) => {

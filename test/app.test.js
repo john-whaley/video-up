@@ -47,6 +47,24 @@ test('configuration fails closed and bounds are exact', () => {
   assert.throws(() => config(dir, { MAX_UPLOAD_BYTES: '2147483649' }));
   assert.equal(config(dir, { MAX_UPLOAD_BYTES: '2147483648' }).maxBytes, 2147483648);
 });
+test('liveness and readiness distinguish SQLite storage availability', async t => {
+  const f = await fixture(t);
+  assert.equal((await fetch(`${f.base}/healthz`)).status, 200);
+  assert.equal((await fetch(`${f.base}/readyz`)).status, 200);
+  const failing = await fixture(t, undefined, { readinessQuery() { throw Error('SQLite read failed'); } });
+  assert.equal((await fetch(`${failing.base}/healthz`)).status, 200);
+  const unavailable = await fetch(`${failing.base}/readyz`);
+  assert.equal(unavailable.status, 503); assert.deepEqual(await unavailable.json(), { error: 'Storage unavailable' });
+});
+test('acceptance Compose keeps readiness and repeatable least-privilege volume initialization', () => {
+  const compose = fs.readFileSync('compose.acceptance.yaml', 'utf8');
+  assert.match(compose, /cap_drop: \[ALL\]/); assert.match(compose, /cap_add: \[CHOWN\]/);
+  assert.ok(!compose.includes('DAC_OVERRIDE')); assert.ok(!compose.includes('chown -R'));
+  assert.match(compose, /chown 0:0 \/var\/lib\/video-up-volume\/data/);
+  assert.match(compose, /chown 10001:10001 \/var\/lib\/video-up-volume\/data/);
+  const dockerfile = fs.readFileSync('Dockerfile', 'utf8');
+  assert.match(dockerfile, /127\.0\.0\.1:3000\/readyz/); assert.ok(!dockerfile.includes('127.0.0.1:3000/healthz'));
+});
 test('offline initialization refuses overwrite and password change is strict and atomic', async t => {
   const f = await fixture(t);
   const change = (oldPassword, newPassword, extra = {}) => fetch(`${f.base}/admin/password`, { method: 'POST', headers: { Authorization: `Basic ${Buffer.from(`admin:${oldPassword}`).toString('base64')}`, Origin: origin, 'Sec-Fetch-Site': 'same-origin', 'Content-Type': 'application/json', ...extra }, body: JSON.stringify({ newPassword, confirmPassword: newPassword }) });

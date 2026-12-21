@@ -58,6 +58,7 @@ Windows PowerShell 使用 `Copy-Item .env.example .env`。本地测试设置 `DA
 |DATA_DIR|必须提供绝对路径，VPS `/var/lib/video-up`|
 |PUBLIC_ORIGIN|必须提供，如 `https://videos.example.com`；无尾部 `/`，必须与浏览器 Origin 一致|
 |凭据|不使用环境变量；停止服务后由附接 TTY 执行 `npm run credentials -- initialize DATA_DIR`，丢失密码使用 `reset DATA_DIR`|
+|健康检查|`/healthz` 仅表示 Node 进程存活；`/readyz` 额外执行 SQLite 最小只读查询，存储不可用时返回 503|
 |MAX_UPLOAD_BYTES|2147483648；可缩小，不可增大|
 |UPLOAD_TIMEOUT_MS|3600000；100–86400000 毫秒；改变后同步评估反代及前端 1 小时超时|
 |MIN_FREE_BYTES|268435456；非负整数|

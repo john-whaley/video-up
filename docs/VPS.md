@@ -28,7 +28,7 @@ sudo cp deploy/video-up.service /etc/systemd/system/video-up.service
 sudo systemctl daemon-reload
 sudo systemctl enable --now video-up
 sudo systemctl status video-up
-curl --fail http://127.0.0.1:3000/healthz
+curl --fail http://127.0.0.1:3000/readyz
 ```
 
 服务只写 `/var/lib/video-up`，`UMask=0077`，不以 root 运行。若更改 DATA_DIR，需同步修改 service 的 ReadWritePaths 和目录权限。磁盘不足或原生模块加载失败时查看 `journalctl -u video-up`，程序不记录认证头或原文件上传内容；不要为排障打开含 Authorization 的调试日志。
@@ -75,7 +75,7 @@ sudo systemctl status video-up
 sudo journalctl -u video-up -n 100 --no-pager
 ```
 
-升级前审阅变更/数据格式兼容性，先停止上传并 `systemctl stop video-up`，完成下面的一致备份。在新 release 目录 `npm ci --omit=dev`、`npm test`，保留旧 release；更新 current 指向新版本后 start，验证 healthz、列表、Range、一次授权上传/下载。失败就 stop、恢复旧 current；若涉及不兼容数据库迁移，必须同时恢复升级前数据备份，不能只回滚程序。首版创建 schema，无自动破坏性迁移。不要把包管理升级、系统升级和程序升级混成一次无法定位的操作。
+升级前审阅变更/数据格式兼容性，先停止上传并 `systemctl stop video-up`，完成下面的一致备份。在新 release 目录 `npm ci --omit=dev`、`npm test`，保留旧 release；更新 current 指向新版本后 start，验证 readyz、列表、Range、一次授权上传/下载。失败就 stop、恢复旧 current；若涉及不兼容数据库迁移，必须同时恢复升级前数据备份，不能只回滚程序。首版创建 schema，无自动破坏性迁移。不要把包管理升级、系统升级和程序升级混成一次无法定位的操作。
 
 ## 备份与恢复
 

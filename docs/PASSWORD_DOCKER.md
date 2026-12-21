@@ -9,8 +9,8 @@ the service is stopped: `npm run credentials -- initialize /absolute/data-dir`. 
 refuses non-TTY input, command-line secrets, a live instance lock, and an already initialized
 database. For a lost password, stop all writers/service, audit that `instance.lock` is absent
 and no process can access the volume, then run `npm run credentials -- reset /absolute/data-dir`;
-reset atomically replaces only the password scrypt record, preserves the administrator name, increments
-its version, and records a timestamped `reset` audit entry without storing a password or hash.
+reset atomically replaces the credential scrypt record while preserving the administrator name, increments
+its version, and records the change time without storing a password in SQLite or logs.
 
 `POST /admin/password` requires HTTPS at the proxy, current Basic authorization, exact
 `Origin`, and `Sec-Fetch-Site: same-origin`. It validates a 15-256 Unicode-code-point
@@ -20,16 +20,20 @@ parallel request gets 409. Old Basic credentials fail immediately with a new 401
 Browsers do not expose a reliable remote way to clear their Basic credential cache; admin
 HTML has `Cache-Control: no-store` and users must authenticate again with the new password.
 
-For local non-production acceptance, create ownership once with
+For local non-production acceptance, create or safely repeat volume ownership setup with
 `docker compose -f compose.acceptance.yaml --profile init run --rm init-data`, then initialize
 credentials from an attached TTY in a stopped container or an equivalent offline host mount,
 then run `docker compose -f compose.acceptance.yaml config`. The init service is the only
-short-lived root process and can only adjust the business data volume; the main application
-uses the
-only writable business volume at `/var/lib/video-up`, a read-only root filesystem, a bounded
+short-lived root process, has only `CHOWN`, and only creates/chowns/chmods the fixed
+`/var/lib/video-up-volume/data` child. It deliberately does not recurse: the named-volume root
+stays root-owned and traversable, so a repeat does not need `DAC_OVERRIDE` after the application
+has made the child mode 0700. On repeat it changes ownership of that known child back to root,
+sets mode 0700 while root owns it, then returns it to UID/GID 10001. The main application uses the only writable business volume at
+`/var/lib/video-up-volume`, with `DATA_DIR=/var/lib/video-up-volume/data`, a read-only root filesystem, a bounded
 `/tmp` tmpfs, fixed non-root UID/GID 10001, all Linux capabilities dropped, and
-`no-new-privileges`. Docker's default seccomp profile remains in effect. Its healthcheck
-only calls `/healthz`, without a secret.
+`no-new-privileges`. Docker's default seccomp profile remains in effect. `/healthz` is
+process liveness only; Docker healthcheck calls `/readyz`, which performs a SQLite read and
+returns 503 when storage is unavailable, without a secret.
 
 Back up only after stopping all writers/service. Archive the single volume including SQLite,
 WAL/SHM, files, and staging as one unit; protect the archive because it contains password
