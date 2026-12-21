@@ -68,12 +68,14 @@ test('offline reset replaces only the credential hash after writers are stopped'
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'video-up-reset-'));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
   await initializeCredentials(dir, 'admin', password);
-  await resetCredentials(dir, 'recovered-admin', 'recovered-password-123456');
+  await resetCredentials(dir, 'recovered-password-123456');
   const db = new Database(path.join(dir, 'videos.sqlite'));
-  const row = db.prepare('SELECT username,password_hash,password_version,changed_at FROM credentials WHERE id=1').get(); db.close();
-  assert.equal(row.username, 'recovered-admin'); assert.equal(row.password_version, 2); assert.ok(row.changed_at);
+  const row = db.prepare('SELECT username,password_hash,password_version,changed_at FROM credentials WHERE id=1').get();
+  const audit = db.prepare('SELECT action,username,occurred_at FROM credential_audit ORDER BY id').all(); db.close();
+  assert.equal(row.username, 'admin'); assert.equal(row.password_version, 2); assert.ok(row.changed_at);
   assert.match(row.password_hash, /"kdf":"scrypt"/); assert.ok(!row.password_hash.includes('recovered-password-123456'));
-  assert.equal(await (async () => { const service = createApp(config(dir)); const server = http.createServer(service.app); await new Promise(resolve => server.listen(0, '127.0.0.1', resolve)); const response = await fetch(`http://127.0.0.1:${server.address().port}/admin`, { headers: { Authorization: `Basic ${Buffer.from('recovered-admin:recovered-password-123456').toString('base64')}` } }); await new Promise(resolve => server.close(resolve)); service.close(); return response.status; })(), 200);
+  assert.deepEqual(audit.map(({ action, username }) => ({ action, username })), [{ action: 'initialized', username: 'admin' }, { action: 'reset', username: 'admin' }]);
+  assert.equal(await (async () => { const service = createApp(config(dir)); const server = http.createServer(service.app); await new Promise(resolve => server.listen(0, '127.0.0.1', resolve)); const response = await fetch(`http://127.0.0.1:${server.address().port}/admin`, { headers: { Authorization: `Basic ${Buffer.from('admin:recovered-password-123456').toString('base64')}` } }); await new Promise(resolve => server.close(resolve)); service.close(); return response.status; })(), 200);
 });
 test('password origin gate rejects before body parsing and cannot lock out valid credentials', async t => {
   const f = await fixture(t);

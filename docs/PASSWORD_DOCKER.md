@@ -9,7 +9,8 @@ the service is stopped: `npm run credentials -- initialize /absolute/data-dir`. 
 refuses non-TTY input, command-line secrets, a live instance lock, and an already initialized
 database. For a lost password, stop all writers/service, audit that `instance.lock` is absent
 and no process can access the volume, then run `npm run credentials -- reset /absolute/data-dir`;
-reset atomically replaces only the scrypt record and increments its version.
+reset atomically replaces only the password scrypt record, preserves the administrator name, increments
+its version, and records a timestamped `reset` audit entry without storing a password or hash.
 
 `POST /admin/password` requires HTTPS at the proxy, current Basic authorization, exact
 `Origin`, and `Sec-Fetch-Site: same-origin`. It validates a 15-256 Unicode-code-point

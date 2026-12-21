@@ -66,22 +66,30 @@ export async function initializeCredentials(dataDir, username, password) {
     db.exec('BEGIN IMMEDIATE');
     db.exec(`CREATE TABLE IF NOT EXISTS videos (id TEXT PRIMARY KEY, name TEXT NOT NULL, ext TEXT NOT NULL, size INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL, state TEXT NOT NULL CHECK(state IN ('uploading','ready')))`);
     db.exec(`CREATE TABLE IF NOT EXISTS credentials (id INTEGER PRIMARY KEY CHECK(id=1), username TEXT NOT NULL UNIQUE, password_hash TEXT NOT NULL, password_version INTEGER NOT NULL, changed_at TEXT NOT NULL)`);
+    db.exec(`CREATE TABLE IF NOT EXISTS credential_audit (id INTEGER PRIMARY KEY, action TEXT NOT NULL CHECK(action IN ('initialized','reset')), username TEXT NOT NULL, occurred_at TEXT NOT NULL)`);
     if (db.prepare('SELECT 1 FROM credentials WHERE id=1').get()) throw Error('Credentials already initialized; use offline recovery after stopping service');
-    db.prepare('INSERT INTO credentials(id,username,password_hash,password_version,changed_at) VALUES (1,?,?,1,?)').run(username, await passwordHash(password), new Date().toISOString());
+    const changedAt = new Date().toISOString();
+    db.prepare('INSERT INTO credentials(id,username,password_hash,password_version,changed_at) VALUES (1,?,?,1,?)').run(username, await passwordHash(password), changedAt);
+    db.prepare('INSERT INTO credential_audit(action,username,occurred_at) VALUES (?,?,?)').run('initialized', username, changedAt);
     db.exec('COMMIT');
   } catch (error) { try { db.exec('ROLLBACK'); } catch {} throw error; } finally { db.close(); }
 }
-export async function resetCredentials(dataDir, username, password) {
-  if (!username || username.includes(':') || /[\r\n]/.test(username) || !validPassword(password)) throw Error('Invalid credentials');
-  const databasePath = path.join(path.resolve(dataDir), 'videos.sqlite');
-  if (!fs.existsSync(databasePath)) throw Error('Credentials are not initialized; use initialize instead');
+export async function resetCredentials(dataDir, password) {
+  if (!validPassword(password)) throw Error('Invalid password');
+  const root = path.resolve(dataDir);
+  if (!fs.existsSync(root) || fs.lstatSync(root).isSymbolicLink()) throw Error('Safe initialized data directory required');
+  const databasePath = path.join(root, 'videos.sqlite');
+  if (!fs.existsSync(databasePath) || fs.lstatSync(databasePath).isSymbolicLink()) throw Error('Credentials are not initialized; use initialize instead');
   const newHash = await passwordHash(password);
   const db = new Database(databasePath);
   try {
     db.exec('BEGIN IMMEDIATE');
-    const current = db.prepare('SELECT password_version FROM credentials WHERE id=1').get();
+    db.exec(`CREATE TABLE IF NOT EXISTS credential_audit (id INTEGER PRIMARY KEY, action TEXT NOT NULL CHECK(action IN ('initialized','reset')), username TEXT NOT NULL, occurred_at TEXT NOT NULL)`);
+    const current = db.prepare('SELECT username,password_version FROM credentials WHERE id=1').get();
     if (!current) throw Error('Credentials are not initialized; use initialize instead');
-    db.prepare('UPDATE credentials SET username=?,password_hash=?,password_version=?,changed_at=? WHERE id=1').run(username, newHash, current.password_version + 1, new Date().toISOString());
+    const changedAt = new Date().toISOString();
+    db.prepare('UPDATE credentials SET password_hash=?,password_version=?,changed_at=? WHERE id=1').run(newHash, current.password_version + 1, changedAt);
+    db.prepare('INSERT INTO credential_audit(action,username,occurred_at) VALUES (?,?,?)').run('reset', current.username, changedAt);
     db.exec('COMMIT');
   } catch (error) { try { db.exec('ROLLBACK'); } catch {} throw error; } finally { db.close(); }
 }
@@ -137,6 +145,9 @@ export function createApp(config, hooks = {}) {
       id INTEGER PRIMARY KEY CHECK(id=1), username TEXT NOT NULL UNIQUE,
       password_hash TEXT NOT NULL, password_version INTEGER NOT NULL,
       changed_at TEXT NOT NULL)`);
+    db.exec(`CREATE TABLE IF NOT EXISTS credential_audit (
+      id INTEGER PRIMARY KEY, action TEXT NOT NULL CHECK(action IN ('initialized','reset')),
+      username TEXT NOT NULL, occurred_at TEXT NOT NULL)`);
     if (!db.prepare('SELECT 1 FROM credentials WHERE id=1').get()) throw Error('Credentials are not initialized; run the offline TTY credential tool before starting service');
     for (const row of db.prepare('SELECT * FROM videos').all()) {
       if (!idPattern.test(row.id) || !['mp4', 'webm'].includes(row.ext)) throw Error('Invalid stored metadata');

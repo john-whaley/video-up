@@ -13,11 +13,12 @@ async function main() {
   if (fs.existsSync(lock)) throw Error('Refusing while service lock exists; stop the service and verify it is stopped');
   const prompt = readline.createInterface({ input: stdin, output: stderr, terminal: true });
   try {
-    const username = await prompt.question('Administrator username: ');
+    const username = mode === 'initialize' ? await prompt.question('Administrator username: ') : null;
     const password = await prompt.question('New password: ', { hideEchoBack: true });
     const confirmation = await prompt.question('Confirm password: ', { hideEchoBack: true });
     if (password !== confirmation) throw Error('Password confirmation does not match');
-    await (mode === 'initialize' ? initializeCredentials : resetCredentials)(dataDir, username, password);
+    if (mode === 'initialize') await initializeCredentials(dataDir, username, password);
+    else await resetCredentials(dataDir, password);
     stderr.write(`Credentials ${mode === 'initialize' ? 'initialized' : 'reset'}. Start the service only after this command exits.\n`);
   } finally { prompt.close(); }
 }
