@@ -1,0 +1,20 @@
+services:
+  video-up:
+    build: .
+    image: video-up:local-acceptance
+    ports:
+      - "127.0.0.1:3000:3000"
+    environment:
+      PUBLIC_ORIGIN: https://videos.example.test
+      DATA_DIR: /var/lib/video-up
+    volumes:
+      - video-up-data:/var/lib/video-up
+    read_only: true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,size=64m
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
+    restart: "no"
+volumes:
+  video-up-data:

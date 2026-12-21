@@ -33,3 +33,16 @@ form.addEventListener('submit', event => {
   request.send(body);
 });
 cancel.addEventListener('click', () => request?.abort());
+
+const passwordForm = document.querySelector('#password');
+const passwordStatus = document.querySelector('#password-status');
+passwordForm.addEventListener('submit', async event => {
+  event.preventDefault();
+  const newPassword = document.querySelector('#new-password').value;
+  const confirmPassword = document.querySelector('#confirm-password').value;
+  try {
+    const response = await fetch('/admin/password', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ newPassword, confirmPassword }) });
+    passwordStatus.textContent = response.ok ? 'Password changed. Reauthenticate with the new password; browsers may cache Basic credentials.' : 'Password change failed.';
+    if (response.ok) passwordForm.reset();
+  } catch { passwordStatus.textContent = 'Network error.'; }
+});

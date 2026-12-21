@@ -1,5 +1,15 @@
 # video-up
 
+## Credential storage and containers
+
+Administrator credentials are no longer loaded from environment variables. Before the first
+network-visible start, stop all writers and run `npm run credentials -- /absolute/DATA_DIR`
+from an attached TTY; it reads the username and password without placing a secret in argv,
+environment, or logs and refuses an initialized instance. Details of password change,
+offline recovery, Docker acceptance, backup, restore, upgrade, and rollback are in
+[`docs/PASSWORD_DOCKER.md`](docs/PASSWORD_DOCKER.md). Do not add `ADMIN_USERNAME` or
+`ADMIN_PASSWORD` back to `.env` or Compose.
+
 简单的单管理员视频站：公开视频列表、浏览器播放和拖动、原文件下载；管理员通过 HTTP Basic 上传并查看进度。视频流式写入和读取，元数据保存在 SQLite。无转码、多用户、评论、前端构建链或外部数据库服务。
 
 ## 本地运行
