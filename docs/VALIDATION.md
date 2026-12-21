@@ -1,0 +1,39 @@
+# 本地验证记录
+
+日期：2026-12-21。版本：package.json `0.1.0`，Git 本地 main 的首次实现提交（可用 `git rev-parse HEAD` 获取准确标识）。工作区 `D:\MyProjects\video-up`。本机 Windows / Node v24.16.0 / npm 11.13.0 / Git 2.54.0.windows.1。
+
+## 初始远端核对
+
+`git ls-remote --symref https://github.com/john-whaley/video-up.git` 成功退出 0 且输出无引用；GitHub API repo size=0，commits 返回 HTTP 409 `Git Repository is empty.`。确认远端无历史后才 `git init -b main` 并添加 origin；没有 clone 覆盖、force、push、PR 或发布操作。初始本地目录含隐藏项为 0，未访问 idit/gamingtest。
+
+## 自动验证
+
+`npm install`：69 packages，审计 70 packages，0 vulnerabilities。`npm audit --omit=dev`：found 0 vulnerabilities（仅代表当前公告库已知结果）。`npm ls --depth=0`：Express 5.3.0、busboy 1.6.0、better-sqlite3 13.2.0。better-sqlite3 本机安装并加载成功。
+
+最终 `npm test` 输出：
+
+```text
+tests 12
+suites 0
+pass 12
+fail 0
+cancelled 0
+skipped 0
+todo 0
+```
+
+覆盖：缺失凭据/非法配置拒绝启动，公开空列表；管理页及其静态路径保护，错凭据 401、Origin 不符 403、认证限流 429；有效 MP4/WebM 上传，UTF-8 文件名；公开播放页/媒体/下载、下载原字节；HTTP 200/HEAD/普通/开放末尾/后缀 206/416 与 Content-Range；同原名不同 ID，重启保留记录；路径/扩展名/MIME/容器头校验；64 字节上限成功、65 字节超限清理（与生产 2 GiB 相同代码路径）；多文件、坏 multipart、chunked 未知长度请求；并发 409；中断/200ms 测试超时清理；低磁盘预检、ENOSPC 写入错误和发布前失败注入；第二实例拒绝启动；真正的子进程在文件发布后、SQLite ready 提交前 exit(77)，重启自动清理锁/文件/元数据；独占发布名冲突保留已有文件；ready 文件缺失拒绝启动。
+
+测试中两条 `Request failed; internal details omitted` 是故意注入的发布故障和文件碰撞，预期 500；不包含凭据或路径。测试使用临时目录，结束时关闭服务并清理，不使用真实视频，也不上传外部素材。
+
+`node --check` 检查 src/app.js、src/server.js、public/site.js、public/admin.js；`git diff --check` 无错误。最终另检查缺失凭据的实际命令行启动退出非零。
+
+## 浏览器观察
+
+临时 loopback 服务 `127.0.0.1:31479`，随机临时凭据、临时 DATA_DIR。Orca 内置浏览器 GET `/` 返回 200，显示“视频列表”和“还没有视频。”，console entries=[]。390×844 手机视口观察正常，DOM `innerWidth=390`、`documentElement.scrollWidth=390`；已查看截图。未进行真实视频上传、播放解码、拖动或管理员 Basic 交互验证，不能将 HTTP 合成字节测试写成端到端播放测试。
+
+## 未验证与交接
+
+无可用 Linux WSL、Nginx 或 FFmpeg，未接触 VPS/域名/生产配置。尚需独立测试人员核验 Linux 原生依赖安装、systemd/Nginx 配置语法及实效、HTTPS/续期、真实磁盘满/断电环境、真实 H.264/AAC 与 WebM 编码在目标浏览器中的播放拖动，以及管理页 Basic 上传/进度交互。未执行真实 2 GiB 写入；大小边界以缩小配置和 2 GiB 配置上限断言验证。无性能/并发播放负载结论。
+
+独立测试发现缺陷后继续修复；未获得最终批准前保持仅本地，不 push/PR/发布。原项目代码未选择公开分发许可证，参考项目未复制代码。

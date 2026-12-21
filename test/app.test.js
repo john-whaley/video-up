@@ -1,0 +1,171 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import http from 'node:http';
+import { once } from 'node:events';
+import Database from 'better-sqlite3';
+import { randomUUID } from 'node:crypto';
+import { spawn } from 'node:child_process';
+import { pathToFileURL } from 'node:url';
+import { createApp, readConfig } from '../src/app.js';
+
+const password = 'test-only-password-123456';
+const origin = 'http://127.0.0.1';
+const auth = `Basic ${Buffer.from(`admin:${password}`).toString('base64')}`;
+const mp4 = Buffer.concat([Buffer.from([0,0,0,24]), Buffer.from('ftypisom'), Buffer.alloc(52, 7)]);
+function config(dir, options = {}) { return readConfig({ ADMIN_USERNAME: 'admin', ADMIN_PASSWORD: password, DATA_DIR: dir, PUBLIC_ORIGIN: origin, MIN_FREE_BYTES: '0', MAX_UPLOAD_BYTES: '1024', ...options }); }
+async function fixture(t, options, hooks) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'video-up-test-'));
+  const conf = config(dir, options);
+  let service = createApp(conf, hooks);
+  let server = http.createServer(service.app);
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  let base = `http://127.0.0.1:${server.address().port}`;
+  async function stop() { await new Promise(resolve => server.close(resolve)); service.close(); }
+  t.after(async () => { await stop(); fs.rmSync(dir, { recursive: true, force: true }); });
+  return { dir, conf, get base() { return base; }, async restart() {
+    await stop(); service = createApp(conf, hooks); server = http.createServer(service.app);
+    await new Promise(resolve => server.listen(0, '127.0.0.1', resolve)); base = `http://127.0.0.1:${server.address().port}`;
+  } };
+}
+function form(data = mp4, name = 'sample.mp4', type = 'video/mp4') {
+  const body = new FormData(); body.append('video', new Blob([data], { type }), name); return body;
+}
+function upload(f, body = form(), headers = {}) { return fetch(`${f.base}/api/videos`, { method: 'POST', headers: { Authorization: auth, Origin: origin, ...headers }, body }); }
+function clean(f) {
+  assert.deepEqual(fs.readdirSync(path.join(f.dir, 'staging')), []);
+  assert.deepEqual(fs.readdirSync(path.join(f.dir, 'files')), []);
+  const db = new Database(path.join(f.dir, 'videos.sqlite')); try { assert.equal(db.prepare('SELECT count(*) AS n FROM videos').get().n, 0); } finally { db.close(); }
+}
+test('configuration fails closed and bounds are exact', () => {
+  assert.throws(() => readConfig({}));
+  const dir = path.resolve('test-data');
+  assert.throws(() => config(dir, { PUBLIC_ORIGIN: 'http://example.com' }));
+  assert.throws(() => config(dir, { MAX_UPLOAD_BYTES: '2147483649' }));
+  assert.equal(config(dir, { MAX_UPLOAD_BYTES: '2147483648' }).maxBytes, 2147483648);
+});
+test('public list, authenticated upload, public range and download, restart and duplicate filenames', async t => {
+  const f = await fixture(t);
+  assert.deepEqual(await (await fetch(`${f.base}/api/videos`)).json(), []);
+  assert.equal((await fetch(`${f.base}/admin`)).status, 401);
+  assert.equal((await fetch(`${f.base}/admin.html`)).status, 401);
+  assert.equal((await upload(f, form(), { Authorization: 'Basic bad' })).status, 401);
+  assert.equal((await upload(f, form(), { Origin: 'https://evil.example' })).status, 403);
+  const result = await upload(f);
+  assert.equal(result.status, 201, await result.clone().text());
+  const video = await result.json();
+  assert.equal((await fetch(`${f.base}/watch/${video.id}`)).status, 200);
+  const full = await fetch(`${f.base}/media/${video.id}`);
+  assert.equal(full.status, 200); assert.equal(full.headers.get('accept-ranges'), 'bytes');
+  assert.deepEqual(Buffer.from(await full.arrayBuffer()), mp4);
+  for (const [range, first, last] of [['bytes=4-11',4,11],['bytes=12-',12,63],['bytes=-8',56,63],['bytes=0-999',0,63]]) {
+    const r = await fetch(`${f.base}/media/${video.id}`, { headers: { Range: range } });
+    assert.equal(r.status, 206); assert.equal(r.headers.get('content-range'), `bytes ${first}-${last}/64`);
+    assert.deepEqual(Buffer.from(await r.arrayBuffer()), mp4.subarray(first,last+1));
+  }
+  const bad = await fetch(`${f.base}/media/${video.id}`, { headers: { Range: 'bytes=64-' } });
+  assert.equal(bad.status, 416); assert.equal(bad.headers.get('content-range'), 'bytes */64');
+  const head = await fetch(`${f.base}/media/${video.id}`, { method: 'HEAD' });
+  assert.equal(head.status, 200); assert.equal(head.headers.get('content-length'), '64'); assert.equal((await head.text()).length, 0);
+  const download = await fetch(`${f.base}/download/${video.id}`);
+  assert.match(download.headers.get('content-disposition'), /^attachment;/); assert.deepEqual(Buffer.from(await download.arrayBuffer()), mp4);
+  const second = await upload(f); assert.equal(second.status,201); assert.notEqual((await second.json()).id,video.id);
+  await f.restart();
+  const rows = await (await fetch(`${f.base}/api/videos`)).json(); assert.equal(rows.length,2);
+  assert.ok(!JSON.stringify(rows).includes(password));
+  assert.equal((await fetch(`${f.base}/media/%2e%2e%2fsecret`)).status,404);
+});
+test('exact byte limit, one-byte excess and invalid content clean up', async t => {
+  const f = await fixture(t, { MAX_UPLOAD_BYTES: '64' });
+  for (const [body, status] of [[form(Buffer.concat([mp4,Buffer.from([1])])),413], [form(Buffer.alloc(40)),415], [form(mp4,'bad.exe'),415], [form(mp4,'../bad.mp4'),415], [form(mp4,'a.mp4','text/plain'),415]]) {
+    const r = await upload(f,body); assert.equal(r.status,status,await r.text()); clean(f);
+  }
+  const extra = form(); extra.append('video',new Blob([mp4],{type:'video/mp4'}),'b.mp4');
+  assert.equal((await upload(f,extra)).status,400); clean(f);
+  const r=await upload(f); assert.equal(r.status,201,await r.text());
+});
+test('disk full, publish failure and low free space preserve no partial publication', async t => {
+  for (const mode of ['disk','publish','free']) await t.test(mode, async t => {
+    const hooks = mode === 'disk' ? {createWriteStream(){ const stream = fs.createWriteStream(os.devNull); queueMicrotask(() => stream.destroy(Object.assign(Error('disk'),{code:'ENOSPC'}))); return stream; }} : mode === 'publish' ? {beforePublish(){throw Error('injected');}} : {statfs(){return {bavail:0,bsize:4096};}};
+    const f=await fixture(t,undefined,hooks); const r=await upload(f); assert.equal(r.status,mode==='publish'?500:507,await r.text()); clean(f);
+  });
+});
+test('aborted and timed out upload cleanup, single upload concurrency', async t => {
+  const f=await fixture(t,{UPLOAD_TIMEOUT_MS:'200'});
+  const request=http.request(`${f.base}/api/videos`,{method:'POST',headers:{Authorization:auth,Origin:origin,'Content-Type':'multipart/form-data; boundary=x'}});
+  request.on('error',()=>{});
+  request.write('--x\r\nContent-Disposition: form-data; name="video"; filename="a.mp4"\r\nContent-Type: video/mp4\r\n\r\n'); request.write(mp4);
+  await new Promise(resolve=>setTimeout(resolve,40));
+  assert.equal((await upload(f)).status,409);
+  request.destroy();
+  await new Promise(resolve=>setTimeout(resolve,80)); clean(f);
+  const timed=http.request(`${f.base}/api/videos`,{method:'POST',headers:{Authorization:auth,Origin:origin,'Content-Type':'multipart/form-data; boundary=x'}});
+  timed.on('error',()=>{});
+  const responsePromise=once(timed,'response');
+  timed.write('--x\r\nContent-Disposition: form-data; name="video"; filename="a.mp4"\r\nContent-Type: video/mp4\r\n\r\n'); timed.write(mp4);
+  const [response]=await responsePromise; assert.equal(response.statusCode,408); response.resume(); timed.destroy();
+  await new Promise(resolve=>setTimeout(resolve,40)); clean(f);
+});
+test('startup clears known crash leftovers and refuses second instance', async t => {
+  const dir=fs.mkdtempSync(path.join(os.tmpdir(),'video-up-recovery-')); t.after(()=>fs.rmSync(dir,{recursive:true,force:true}));
+  const conf=config(dir); const first=createApp(conf); assert.throws(()=>createApp(conf)); first.close();
+  const id=randomUUID(); const db=new Database(path.join(dir,'videos.sqlite'));
+  db.prepare("INSERT INTO videos(id,name,ext,size,created_at,state) VALUES (?,?,'mp4',0,?,'uploading')").run(id,'a.mp4',new Date().toISOString());db.close();
+  fs.writeFileSync(path.join(dir,'files',`${id}.mp4`),mp4);fs.writeFileSync(path.join(dir,'staging',`${id}.part`),mp4);
+  const service=createApp(conf);service.close(); clean({dir});
+});
+test('chunked request, WebM, malformed multipart and authentication throttle', async t => {
+  const f=await fixture(t);
+  const webm=Buffer.concat([Buffer.from([0x1a,0x45,0xdf,0xa3]),Buffer.alloc(32)]);
+  const boundary='chunked-test';
+  const body=Buffer.concat([Buffer.from(`--${boundary}\r\nContent-Disposition: form-data; name="video"; filename="测试.webm"\r\nContent-Type: video/webm\r\n\r\n`),webm,Buffer.from(`\r\n--${boundary}--\r\n`)]);
+  const request=http.request(`${f.base}/api/videos`,{method:'POST',headers:{Authorization:auth,Origin:origin,'Content-Type':`multipart/form-data; boundary=${boundary}`}});
+  const responsePromise=once(request,'response');
+  request.write(body.subarray(0,80)); request.end(body.subarray(80));
+  const [response]=await responsePromise;response.resume();assert.equal(response.statusCode,201);
+  const rows=await(await fetch(`${f.base}/api/videos`)).json(); assert.equal(rows[0].name,'测试.webm');
+  const malformed=await fetch(`${f.base}/api/videos`,{method:'POST',headers:{Authorization:auth,Origin:origin},body:'not multipart'});
+  assert.equal(malformed.status,400);
+  const truncated=await fetch(`${f.base}/api/videos`,{method:'POST',headers:{Authorization:auth,Origin:origin,'Content-Type':'multipart/form-data; boundary=x'},body:'--x\r\nbroken'});
+  assert.equal(truncated.status,400);
+  assert.deepEqual(fs.readdirSync(path.join(f.dir,'staging')),[]);
+  for(let i=0;i<10;i++) assert.equal((await fetch(`${f.base}/admin`)).status,401);
+  assert.equal((await fetch(`${f.base}/admin`,{headers:{Authorization:auth}})).status,429);
+  assert.equal((await fetch(`${f.base}/api/videos`)).status,200);
+});
+test('real process death after file publication is recovered on restart', async t => {
+  const dir=fs.mkdtempSync(path.join(os.tmpdir(),'video-up-crash-'));
+  t.after(()=>fs.rmSync(dir,{recursive:true,force:true}));
+  const conf=config(dir);
+  const moduleUrl=pathToFileURL(path.resolve('src/app.js')).href;
+  const source=`import {createApp} from ${JSON.stringify(moduleUrl)};import http from 'node:http';const service=createApp(${JSON.stringify(conf)},{beforePublish(){process.exit(77)}});const server=http.createServer(service.app);server.listen(0,'127.0.0.1',()=>console.log(server.address().port));`;
+  const child=spawn(process.execPath,['--input-type=module','-e',source],{stdio:['ignore','pipe','pipe']});
+  t.after(()=>{if(child.exitCode===null)child.kill();});
+  const exited=once(child,'exit');
+  const port=await new Promise((resolve,reject)=>{child.stdout.once('data',data=>resolve(Number(data.toString().trim())));child.once('error',reject);child.stderr.once('data',data=>reject(Error(data.toString())));});
+  await assert.rejects(upload({base:`http://127.0.0.1:${port}`}));
+  assert.equal((await exited)[0],77);
+  assert.equal(fs.readdirSync(path.join(dir,'files')).length,1);
+  const service=createApp(conf);service.close();clean({dir});
+});
+test('exclusive publication collision preserves preexisting file and missing ready data fails closed', async t => {
+  let collision;
+  const f=await fixture(t,undefined,{createWriteStream(temporary){
+    const id=path.basename(temporary,'.part');
+    collision=path.join(path.dirname(path.dirname(temporary)),'files',`${id}.mp4`);
+    fs.writeFileSync(collision,'preexisting-do-not-overwrite');
+    return fs.createWriteStream(temporary,{flags:'wx'});
+  }});
+  assert.equal((await upload(f)).status,500);
+  assert.equal(fs.readFileSync(collision,'utf8'),'preexisting-do-not-overwrite');
+  assert.deepEqual(await(await fetch(`${f.base}/api/videos`)).json(),[]);
+  assert.deepEqual(fs.readdirSync(path.join(f.dir,'staging')),[]);
+  const dir=fs.mkdtempSync(path.join(os.tmpdir(),'video-up-missing-'));
+  t.after(()=>fs.rmSync(dir,{recursive:true,force:true}));
+  const conf=config(dir);const service=createApp(conf);service.close();
+  const db=new Database(path.join(dir,'videos.sqlite'));
+  db.prepare("INSERT INTO videos(id,name,ext,size,created_at,state) VALUES (?,?,'mp4',64,?,'ready')").run(randomUUID(),'lost.mp4',new Date().toISOString());db.close();
+  assert.throws(()=>createApp(conf),/Published file missing/);
+});

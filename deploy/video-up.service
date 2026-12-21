@@ -1,0 +1,25 @@
+[Unit]
+Description=Video upload and public playback
+After=network.target
+
+[Service]
+Type=simple
+User=video-up
+Group=video-up
+WorkingDirectory=/opt/video-up/current
+Environment=NODE_ENV=production
+EnvironmentFile=/etc/video-up.env
+ExecStart=/usr/bin/node src/server.js
+Restart=on-failure
+RestartSec=5
+KillSignal=SIGTERM
+TimeoutStopSec=20
+UMask=0077
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/var/lib/video-up
+
+[Install]
+WantedBy=multi-user.target
