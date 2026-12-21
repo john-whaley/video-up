@@ -79,6 +79,75 @@ test('multipart uses busboy built-in header bounds, not a configurable pair limi
   assert.equal(fs.readdirSync(path.join(f.dir, 'files')).length, 1);
   assert.equal((await (await fetch(`${f.base}/api/videos`)).json()).length, 1);
 });
+test('upload parser errors leave the child process healthy and able to upload again', async t => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'video-up-parser-errors-'));
+  const moduleUrl = pathToFileURL(path.resolve('src/app.js')).href;
+  const source = `import {createApp} from ${JSON.stringify(moduleUrl)};import http from 'node:http';const service=createApp(${JSON.stringify(config(dir))});const server=http.createServer(service.app);server.listen(0,'127.0.0.1',()=>console.log(server.address().port));`;
+  const child = spawn(process.execPath, ['--input-type=module', '-e', source], { stdio: ['ignore', 'pipe', 'pipe'] });
+  const exited = once(child, 'exit');
+  let stderr = '';
+  child.stderr.on('data', data => { stderr += data; });
+  t.after(async () => {
+    if (child.exitCode === null && child.signalCode === null) child.kill();
+    await exited;
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+  const port = await new Promise((resolve, reject) => {
+    child.stdout.once('data', data => resolve(Number(data.toString().trim())));
+    child.once('error', reject);
+    child.once('exit', code => reject(Error(`Startup exited ${code}: ${stderr}`)));
+  });
+  const f = { dir, base: `http://127.0.0.1:${port}` };
+  const prefix = '--errors\r\nContent-Disposition: form-data; name="video"; filename="sample.mp4"\r\nContent-Type: video/mp4\r\n';
+  const headers = { 'Content-Type': 'multipart/form-data; boundary=errors' };
+  // Leave the body open: destroying busboy after its first header error can emit a second error.
+  const oversized = http.request(`${f.base}/api/videos`, { method: 'POST', headers: { ...headers, Authorization: auth, Origin: origin } });
+  oversized.on('error', () => {});
+  const oversizedResponse = once(oversized, 'response');
+  oversized.write(`${prefix}X-Large: ${'x'.repeat(16 * 1024)}`);
+  const [rejection] = await oversizedResponse;
+  assert.equal(rejection.statusCode, 400);
+  rejection.resume();
+  oversized.destroy();
+  await new Promise(resolve => setTimeout(resolve, 50));
+  assert.equal(child.exitCode, null, stderr);
+  assert.equal((await fetch(`${f.base}/healthz`)).status, 200);
+  clean(f);
+  const cases = [
+    Buffer.from(`${prefix}X-Large: ${'x'.repeat(16 * 1024)}\r\n\r\n--errors--\r\n`),
+    Buffer.from('--errors\r\ninvalid part header\r\n\r\n--errors--\r\n'),
+    Buffer.concat([Buffer.from(`${prefix}\r\n`), mp4])
+  ];
+  for (const body of cases) {
+    const response = await upload(f, body, headers);
+    assert.equal(response.status, 400, await response.text());
+    // Keep the child running across cleanup and a new connection, not merely until the 400 arrives.
+    await new Promise(resolve => setTimeout(resolve, 50));
+    assert.equal(child.exitCode, null, stderr);
+    assert.equal((await fetch(`${f.base}/healthz`)).status, 200);
+    clean(f);
+  }
+  const invalid = await upload(f, form(mp4, 'sample.mp4', 'text/plain'));
+  assert.equal(invalid.status, 415);
+  assert.equal((await fetch(`${f.base}/healthz`)).status, 200);
+  clean(f);
+  const interrupted = http.request(`${f.base}/api/videos`, { method: 'POST', headers: { ...headers, Authorization: auth, Origin: origin } });
+  interrupted.on('error', () => {});
+  interrupted.write(`${prefix}\r\n`);
+  interrupted.write(mp4);
+  await new Promise(resolve => setTimeout(resolve, 50));
+  interrupted.destroy();
+  await new Promise(resolve => setTimeout(resolve, 50));
+  assert.equal((await fetch(`${f.base}/healthz`)).status, 200);
+  clean(f);
+  const valid = await upload(f);
+  assert.equal(valid.status, 201, await valid.clone().text());
+  const video = await valid.json();
+  const downloaded = await fetch(`${f.base}/download/${video.id}`);
+  assert.deepEqual(Buffer.from(await downloaded.arrayBuffer()), mp4);
+  assert.equal(child.exitCode, null, stderr);
+  assert.equal(stderr, '');
+});
 test('public list, authenticated upload, public range and download, restart and duplicate filenames', async t => {
   const f = await fixture(t);
   assert.deepEqual(await (await fetch(`${f.base}/api/videos`)).json(), []);

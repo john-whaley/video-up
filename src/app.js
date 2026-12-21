@@ -161,14 +161,17 @@ export function createApp(config, hooks = {}) {
         rejectUpload = reject;
         timer = setTimeout(() => reject(problem(408, 'Upload timed out')), config.uploadTimeoutMs);
         req.once('aborted', onAborted);
-        req.once('error', reject);
-        parser.once('error', () => reject(problem(400, 'Malformed or interrupted upload')));
+        req.on('error', reject);
+        // Keep listening through destroy(): busboy may emit another error while cleaning up.
+        parser.on('error', () => reject(problem(400, 'Malformed or interrupted upload')));
         for (const event of ['filesLimit', 'fieldsLimit', 'partsLimit']) parser.once(event, () => reject(problem(400, 'Exactly one video file is required')));
         parser.on('field', () => reject(problem(400, 'Unexpected form field')));
         parser.on('file', (field, stream, info) => {
           try {
           seen = true;
           input = stream;
+          // Invalid files can be rejected before pipeline attaches its own error listeners.
+          stream.on('error', error => reject(error.code || error.status ? error : problem(400, 'Malformed or interrupted upload')));
           name = info.filename;
           ext = path.extname(name || '').slice(1).toLowerCase();
           if (field !== 'video' || !name || Buffer.byteLength(name) > 240 || /[\x00-\x1f\x7f/\\]/.test(name) || !['mp4', 'webm'].includes(ext) || info.mimeType !== `video/${ext}`) {

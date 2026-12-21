@@ -1,6 +1,14 @@
 # 本地验证记录
 
-日期：2026-12-21。版本：package.json `0.1.1`，基线为首次实现提交 `9e45ee8`；当前修复提交可用 `git rev-parse HEAD` 获取准确标识。工作区 `D:\MyProjects\video-up`。本机 Windows / Node v24.16.0 / npm 11.13.0 / Git 2.54.0.windows.1。
+日期：2026-12-21。版本：package.json `0.1.2`，本次基线为 `0.1.1` 提交 `1c6b5e2`（首次实现 `9e45ee8`）；当前修复提交可用 `git rev-parse HEAD` 获取准确标识。工作区 `D:\MyProjects\video-up`。本机 Windows / Node v24.16.0 / npm 11.13.0 / Git 2.54.0.windows.1。
+
+## 0.1.2 上传错误生命周期修复
+
+副手指出超大部分头可能在 400 之后触发进程退出。新增子进程测试先在未修复基线上确切复现：用 chunked 请求写入超过 16 KiB 的部分头，保持请求体未结束，收到 400 后原进程 exit 1，stderr 包含 Multipart._destroy 的未处理 `Unexpected end of form`。先前一次性发送完整 multipart 的测试不会稳定触发销毁时的第二次 error，不能替代这个场景。
+
+最小修复：请求和 busboy parser 的错误监听持续保留到销毁过程，文件输入流在验证及 pipeline 建立之前也安装错误监听；重复 error 仍拒绝同一个已结算 Promise，不使用全局 uncaughtException 或吞掉清理流程。无状态的输入解析错误映射到 400，保留带 code/status 的错误以维持 ENOSPC 等磁盘 507 和超限 413 的语义；原临时文件、数据库和并发标志清理保持执行。
+
+新增真实子进程回归依次发送未结束的超大头、完整超大头、错误头语法、文件内容未结束的 multipart、无效 MIME 和中断请求；检查 400（MIME 为原有 415）、staging/未发布记录清理，并在同一进程的新连接请求 `/healthz` 得到 200。随后正常上传返回 201、原件下载字节一致，进程仍运行且 stderr 为空。原管理路径编码鉴权 P3、内建头限制、上传/下载/Range、磁盘错误和崩溃恢复测试均保留并通过。未增加依赖，未更改认证或公开端点。
 
 ## 0.1.1 定向修复
 
@@ -19,9 +27,9 @@
 最终 `npm test` 输出：
 
 ```text
-tests 14
+tests 15
 suites 0
-pass 14
+pass 15
 fail 0
 cancelled 0
 skipped 0
