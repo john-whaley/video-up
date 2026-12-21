@@ -3,10 +3,11 @@
 ## Credential storage and containers
 
 Administrator credentials are no longer loaded from environment variables. Before the first
-network-visible start, stop all writers and run `npm run credentials -- /absolute/DATA_DIR`
+network-visible start, stop all writers and run `npm run credentials -- initialize /absolute/DATA_DIR`
 from an attached TTY; it reads the username and password without placing a secret in argv,
-environment, or logs and refuses an initialized instance. Details of password change,
-offline recovery, Docker acceptance, backup, restore, upgrade, and rollback are in
+environment, or logs and refuses an initialized instance. Lost-password recovery requires the
+same stopped/audited state and `npm run credentials -- reset /absolute/DATA_DIR`. Details of
+password change, offline recovery, Docker acceptance, backup, restore, upgrade, and rollback are in
 [`docs/PASSWORD_DOCKER.md`](docs/PASSWORD_DOCKER.md). Do not add `ADMIN_USERNAME` or
 `ADMIN_PASSWORD` back to `.env` or Compose.
 
@@ -24,7 +25,7 @@ npm start
 npm test
 ```
 
-Windows PowerShell 使用 `Copy-Item .env.example .env`。本地测试设置 `DATA_DIR=D:/MyProjects/video-up/data`（Linux 可用绝对路径）、`PUBLIC_ORIGIN=http://127.0.0.1:3000`，设置自己的 `ADMIN_USERNAME` 和至少 16 字符随机 `ADMIN_PASSWORD`；访问 `http://127.0.0.1:3000`。占位凭据、缺失凭据、非绝对数据路径、非本机 HTTP Origin 和不合法配置均拒绝启动。不要在命令参数、截图或日志中暴露真实凭据；`.env` 和数据目录不入 Git。
+Windows PowerShell 使用 `Copy-Item .env.example .env`。本地测试设置 `DATA_DIR=D:/MyProjects/video-up/data`（Linux 可用绝对路径）和 `PUBLIC_ORIGIN=http://127.0.0.1:3000`，然后在不对公网开放且服务停止时通过离线 TTY 工具初始化凭据；访问 `http://127.0.0.1:3000`。非绝对数据路径、非本机 HTTP Origin、未初始化凭据和不合法配置均拒绝启动。不要在命令参数、截图或日志中暴露真实凭据；`.env` 和数据目录不入 Git。
 
 原生扩展 `better-sqlite3` 必须按目标操作系统和 CPU 架构安装；不要把 Windows 的 node_modules 复制到 Linux。若目标没有预编译包，需要 Python 3 和 C/C++ 编译工具。依赖许可证及来源见 [THIRD_PARTY.md](THIRD_PARTY.md)。
 
@@ -56,8 +57,7 @@ Windows PowerShell 使用 `Copy-Item .env.example .env`。本地测试设置 `DA
 |PORT|3000|
 |DATA_DIR|必须提供绝对路径，VPS `/var/lib/video-up`|
 |PUBLIC_ORIGIN|必须提供，如 `https://videos.example.com`；无尾部 `/`，必须与浏览器 Origin 一致|
-|ADMIN_USERNAME|必须提供，不含 `:`/换行，不能是占位值|
-|ADMIN_PASSWORD|必须提供，至少 16 字符且不能是示例占位值；使用独立随机密码|
+|凭据|不使用环境变量；停止服务后由附接 TTY 执行 `npm run credentials -- initialize DATA_DIR`，丢失密码使用 `reset DATA_DIR`|
 |MAX_UPLOAD_BYTES|2147483648；可缩小，不可增大|
 |UPLOAD_TIMEOUT_MS|3600000；100–86400000 毫秒；改变后同步评估反代及前端 1 小时超时|
 |MIN_FREE_BYTES|268435456；非负整数|

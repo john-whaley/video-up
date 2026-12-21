@@ -71,6 +71,20 @@ export async function initializeCredentials(dataDir, username, password) {
     db.exec('COMMIT');
   } catch (error) { try { db.exec('ROLLBACK'); } catch {} throw error; } finally { db.close(); }
 }
+export async function resetCredentials(dataDir, username, password) {
+  if (!username || username.includes(':') || /[\r\n]/.test(username) || !validPassword(password)) throw Error('Invalid credentials');
+  const databasePath = path.join(path.resolve(dataDir), 'videos.sqlite');
+  if (!fs.existsSync(databasePath)) throw Error('Credentials are not initialized; use initialize instead');
+  const newHash = await passwordHash(password);
+  const db = new Database(databasePath);
+  try {
+    db.exec('BEGIN IMMEDIATE');
+    const current = db.prepare('SELECT password_version FROM credentials WHERE id=1').get();
+    if (!current) throw Error('Credentials are not initialized; use initialize instead');
+    db.prepare('UPDATE credentials SET username=?,password_hash=?,password_version=?,changed_at=? WHERE id=1').run(username, newHash, current.password_version + 1, new Date().toISOString());
+    db.exec('COMMIT');
+  } catch (error) { try { db.exec('ROLLBACK'); } catch {} throw error; } finally { db.close(); }
+}
 function basicCredentials(req) {
   const raw = req.get('authorization') || '';
   if (!/^Basic [A-Za-z0-9+/]+=*$/i.test(raw)) return null;
@@ -148,15 +162,14 @@ export function createApp(config, hooks = {}) {
     res.set({ 'X-Content-Type-Options': 'nosniff', 'Referrer-Policy': 'no-referrer', 'Content-Security-Policy': "default-src 'self'; script-src 'self'; style-src 'self'; media-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'" });
     next();
   });
-  function failedAuth(req, res, status = 401, message = 'Administrator authentication required') {
+  function failedAuth(req, res, message = 'Administrator authentication required') {
     res.set('Cache-Control', 'no-store');
     const now = Date.now();
     failures = failures.filter(t => now - t < 60000);
     failures.push(now);
-    // Origin rejections count, but are never allowed to make a durable lockout.
-    if (failures.length > 10 && status !== 403) return res.set({ 'Retry-After': '60', Connection: 'close' }).status(429).json({ error: 'Too many authentication failures; retry later' });
-    if (status === 401) res.set('WWW-Authenticate', 'Basic realm="video-up admin", charset="UTF-8"');
-    return res.set('Connection', 'close').status(status).json({ error: message });
+    if (failures.length > 10) return res.set({ 'Retry-After': '60', Connection: 'close' }).status(429).json({ error: 'Too many authentication failures; retry later' });
+    res.set('WWW-Authenticate', 'Basic realm="video-up admin", charset="UTF-8"');
+    return res.set('Connection', 'close').status(401).json({ error: message });
   }
   async function authenticate(req, res) {
     res.set('Cache-Control', 'no-store');
@@ -199,10 +212,13 @@ export function createApp(config, hooks = {}) {
   app.get('/media/:id', media(false));
   app.get('/download/:id', media(true));
 
-  app.post('/admin/password', express.json({ limit: PASSWORD_BODY_MAX, strict: true }), async (req, res, next) => {
+  function passwordOriginGate(req, res, next) {
+    // This is intentionally before every body parser: hostile cross-origin bodies are never consumed.
+    if (req.get('origin') !== config.origin || req.get('sec-fetch-site') !== 'same-origin') return res.set({ 'Cache-Control': 'no-store', Connection: 'close' }).status(403).json({ error: 'Matching Origin and same-origin request required' });
+    next();
+  }
+  app.post('/admin/password', passwordOriginGate, express.json({ limit: PASSWORD_BODY_MAX, strict: true }), async (req, res, next) => {
     try {
-      // A password change is a browser-only HTTPS operation; reject before reading secrets.
-      if (req.get('origin') !== config.origin || req.get('sec-fetch-site') !== 'same-origin') return failedAuth(req, res, 403, 'Matching Origin and same-origin request required');
       const authenticated = await authenticate(req, res);
       if (!authenticated) return;
       const { newPassword, confirmPassword } = req.body || {};

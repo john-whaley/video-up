@@ -9,7 +9,7 @@ import Database from 'better-sqlite3';
 import { randomUUID } from 'node:crypto';
 import { spawn } from 'node:child_process';
 import { pathToFileURL } from 'node:url';
-import { createApp, readConfig, initializeCredentials } from '../src/app.js';
+import { createApp, readConfig, initializeCredentials, resetCredentials } from '../src/app.js';
 
 const password = 'test-only-password-123456';
 const origin = 'http://127.0.0.1';
@@ -63,6 +63,32 @@ test('offline initialization refuses overwrite and password change is strict and
   const [first, second] = await Promise.all([change('new-test-password-123456', 'concurrent-password-123456'), change('new-test-password-123456', 'concurrent-password-abcdef')]);
   assert.deepEqual([first.status, second.status].sort(), [200, 409]);
   await assert.rejects(initializeCredentials(f.dir, 'admin', 'cannot-overwrite-password-123456'));
+});
+test('offline reset replaces only the credential hash after writers are stopped', async t => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'video-up-reset-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  await initializeCredentials(dir, 'admin', password);
+  await resetCredentials(dir, 'recovered-admin', 'recovered-password-123456');
+  const db = new Database(path.join(dir, 'videos.sqlite'));
+  const row = db.prepare('SELECT username,password_hash,password_version,changed_at FROM credentials WHERE id=1').get(); db.close();
+  assert.equal(row.username, 'recovered-admin'); assert.equal(row.password_version, 2); assert.ok(row.changed_at);
+  assert.match(row.password_hash, /"kdf":"scrypt"/); assert.ok(!row.password_hash.includes('recovered-password-123456'));
+  assert.equal(await (async () => { const service = createApp(config(dir)); const server = http.createServer(service.app); await new Promise(resolve => server.listen(0, '127.0.0.1', resolve)); const response = await fetch(`http://127.0.0.1:${server.address().port}/admin`, { headers: { Authorization: `Basic ${Buffer.from('recovered-admin:recovered-password-123456').toString('base64')}` } }); await new Promise(resolve => server.close(resolve)); service.close(); return response.status; })(), 200);
+});
+test('password origin gate rejects before body parsing and cannot lock out valid credentials', async t => {
+  const f = await fixture(t);
+  const good = (newPassword = 'origin-good-password-123456') => fetch(`${f.base}/admin/password`, { method: 'POST', headers: { Authorization: auth, Origin: origin, 'Sec-Fetch-Site': 'same-origin', 'Content-Type': 'application/json' }, body: JSON.stringify({ newPassword, confirmPassword: newPassword }) });
+  for (let i = 0; i < 10; i++) {
+    const request = http.request(`${f.base}/admin/password`, { method: 'POST', headers: { Authorization: auth, Origin: 'https://evil.example', 'Sec-Fetch-Site': 'cross-site', 'Content-Type': 'application/json', 'Content-Length': '999999' } });
+    const response = once(request, 'response'); request.write('{');
+    const [result] = await response; assert.equal(result.statusCode, 403); result.resume(); request.destroy();
+  }
+  assert.equal((await good()).status, 200);
+  const replacementAuth = `Basic ${Buffer.from('admin:origin-good-password-123456').toString('base64')}`;
+  for (let i = 0; i < 10; i++) assert.equal((await fetch(`${f.base}/admin`, { headers: { Authorization: 'Basic bad' } })).status, 401);
+  assert.equal((await fetch(`${f.base}/admin`, { headers: { Authorization: replacementAuth } })).status, 429);
+  const bodyBeforeParser = await fetch(`${f.base}/admin/password`, { method: 'POST', headers: { Authorization: replacementAuth, Origin: 'https://evil.example', 'Content-Type': 'application/json' }, body: JSON.stringify({ newPassword: 'x'.repeat(5000) }) });
+  assert.equal(bodyBeforeParser.status, 403);
 });
 test('ordinary and encoded admin routes require Basic for GET and HEAD', async t => {
   const f = await fixture(t);

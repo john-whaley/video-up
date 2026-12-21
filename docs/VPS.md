@@ -21,7 +21,7 @@ sudo install -m 600 /dev/null /etc/video-up.env
 sudoedit /etc/video-up.env
 ```
 
-环境文件填入 `.env.example` 的变量，替换所有占位值：HOST=127.0.0.1、PORT=3000、DATA_DIR=/var/lib/video-up、PUBLIC_ORIGIN=https://实际域名，设置独立的长随机管理员凭据。该文件由 systemd 读取，服务用户无需直接读取；使用 systemd EnvironmentFile 支持的 `KEY=value` 语法，含特殊字符时正确引用，勿使用 shell 表达式。不要把环境文件放在 Web 根目录、Git 或交付包中。
+环境文件只填入 `.env.example` 的非秘密变量：HOST=127.0.0.1、PORT=3000、DATA_DIR=/var/lib/video-up、PUBLIC_ORIGIN=https://实际域名。不要在环境文件、argv、日志、Web 根目录、Git 或交付包中放管理员凭据；服务停止且尚未公网开放时，以 video-up 运行账户附接 TTY 执行 `npm run credentials -- initialize /var/lib/video-up`。丢失密码时先停止服务、审计没有其他 writer/instance.lock，再用同一受控 TTY 执行 `npm run credentials -- reset /var/lib/video-up`。EnvironmentFile 仅使用 systemd 支持的 `KEY=value` 语法，含特殊字符时正确引用，勿使用 shell 表达式。
 
 ```sh
 sudo cp deploy/video-up.service /etc/systemd/system/video-up.service
@@ -79,7 +79,7 @@ sudo journalctl -u video-up -n 100 --no-pager
 
 ## 备份与恢复
 
-不在线直接复制一个 SQLite 主文件。单管理员的简单可靠流程：停止服务，确认已停止，然后一起备份整个 DATA_DIR（含 videos.sqlite 及可能存在的 -wal/-shm、files/staging）和对应源代码版本；环境凭据用单独受控、加密的备份存储。备份放在其他磁盘/主机并限制权限。
+不在线直接复制一个 SQLite 主文件。单管理员的简单可靠流程：停止服务，确认已停止，然后一起备份整个 DATA_DIR（含 videos.sqlite 及可能存在的 -wal/-shm、files/staging）和对应源代码版本；数据库仅含密码哈希，密码本身从不进入环境文件或备份。备份放在其他磁盘/主机并限制权限。
 
 ```sh
 sudo systemctl stop video-up

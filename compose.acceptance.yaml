@@ -1,4 +1,19 @@
 services:
+  init-data:
+    image: video-up:local-acceptance
+    build: .
+    user: "0:0"
+    volumes:
+      - video-up-data:/var/lib/video-up
+    read_only: true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,size=16m
+    cap_drop: [ALL]
+    cap_add: [CHOWN]
+    security_opt:
+      - no-new-privileges:true
+    entrypoint: ["/bin/sh", "-ec", "install -d -o 10001 -g 10001 -m 0700 /var/lib/video-up && chown -R 10001:10001 /var/lib/video-up"]
+    profiles: ["init"]
   video-up:
     build: .
     image: video-up:local-acceptance
