@@ -13,7 +13,8 @@
   function art(v) {
     const box = document.createElement('div'); box.className = `cover ${v.coverStatus === 'pending' ? 'pending' : ''}`;
     const icon = document.createElement('span'); icon.className = 'cover-mark'; icon.textContent = v.coverStatus === 'pending' ? '◌' : '▷'; box.append(icon);
-    const note = document.createElement('span'); note.className = 'cover-note'; note.textContent = v.coverStatus === 'pending' ? '封面生成中' : 'LUMEN ORIGINAL'; box.append(note);
+    const note = document.createElement('span'); note.className = 'cover-note';
+    note.textContent = v.coverStatus === 'pending' ? '封面生成中' : (v.coverStatus === 'failed' || !v.coverUrl ? '暂无封面' : 'LUMEN ORIGINAL'); box.append(note);
     const url = cover(v);
     if (url) { const img = document.createElement('img'); img.alt = ''; img.loading = 'lazy'; img.onload = () => box.classList.add('ready'); img.onerror = () => { img.remove(); box.classList.remove('pending'); note.textContent = '暂无封面'; }; img.src = url; box.append(img); }
     const play = document.createElement('span'); play.className = 'play-icon'; play.textContent = '▶'; box.append(play);
@@ -75,7 +76,10 @@
     $('#title').textContent = v.name; document.title = `${v.name} · 光影库`; $('#metadata').textContent = `${date(v)} · ${size(v.size)} · ${duration(v.durationSeconds)}`;
     const player = $('#player'); player.src = `/api/videos/${encodeURIComponent(id)}/stream`; if (cover(v)) player.poster = cover(v);
     const a = $('#download'); a.href = `/api/videos/${encodeURIComponent(id)}/download`; a.hidden = false;
-    player.addEventListener('error', () => status.textContent = '无法播放此编码或文件，请下载原文件。');
+    const playerError = '无法播放此编码或文件，请下载原文件。';
+    player.addEventListener('error', () => status.textContent = playerError);
+    const clearPlayerError = () => { if (status.textContent === playerError) status.textContent = ''; };
+    ['loadeddata', 'canplay', 'playing'].forEach(event => player.addEventListener(event, clearPlayerError));
     $('#speed').onchange = e => player.playbackRate = Number(e.target.value);
     $('#fullscreen').onclick = async () => { try { if (player.requestFullscreen) await player.requestFullscreen(); else if (player.webkitEnterFullscreen) player.webkitEnterFullscreen(); else status.textContent = '请使用播放器的全屏按钮。'; } catch { status.textContent = '请使用播放器的全屏按钮。'; } };
     if (new URLSearchParams(location.search).get('autoplay') === '1') player.play().catch(() => { status.textContent = '浏览器暂未允许自动播放，点击播放器中的播放按钮即可。'; });
