@@ -1,1 +1,12 @@
-<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width"><title>Video administration</title><link rel="stylesheet" href="/style.css"><script src="/admin.js" defer></script></head><body><header><a href="/">Back to list</a></header><main><h1>Upload video</h1><form id="upload"><label>Video file <input id="file" type="file" accept="video/mp4,video/webm" required></label><p><button id="submit" type="submit">Upload</button> <button id="cancel" type="button" disabled>Cancel</button></p></form><progress id="progress" max="100" value="0"></progress><p id="status" role="status"></p><h2>Change administrator password</h2><form id="password"><label>New password <input id="new-password" type="password" autocomplete="new-password" minlength="15" maxlength="256" required></label><label>Confirm password <input id="confirm-password" type="password" autocomplete="new-password" minlength="15" maxlength="256" required></label><p><button type="submit">Change password</button></p></form><p id="password-status" role="status"></p></main></body></html>
+<!doctype html>
+<html lang="zh-CN">
+<head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>管理员操作</title><link rel="stylesheet" href="/style.css"><script src="/admin.js" defer></script></head>
+<body><header><a class="brand" href="/">返回公开视频</a></header><main>
+<h1>管理员操作</h1><p id="status" role="status" aria-live="polite"></p>
+<section id="login-panel" class="panel"><h2>管理员登录</h2><form id="login-form"><label>管理员密码<input id="login-password" type="password" autocomplete="current-password" required></label><button type="submit">登录</button></form></section>
+<section id="admin-panel" class="panel" hidden><div class="section-heading"><h2>上传视频</h2><button id="logout" type="button" class="secondary">退出登录</button></div>
+<p>支持 MP4 或 WebM，单文件最大 2 GiB（2,147,483,648 字节）。上传完成后视频会公开显示。</p>
+<form id="upload"><label>视频文件<input id="file" type="file" accept="video/mp4,video/webm" required></label><div class="actions"><button id="submit" type="submit">上传</button><button id="cancel" class="secondary" type="button" disabled>取消上传</button></div></form>
+<progress id="progress" max="100" value="0" aria-label="上传进度"></progress><p id="upload-status" role="status" aria-live="polite"></p>
+<details><summary>修改密码</summary><form id="password-form"><label>当前密码<input id="current-password" type="password" autocomplete="current-password" required></label><label>新密码<input id="new-password" type="password" autocomplete="new-password" required></label><button type="submit">修改密码</button></form></details>
+</section></main></body></html>

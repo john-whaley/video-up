@@ -1,34 +1,38 @@
+const status = document.querySelector('#status');
 async function load() {
-  const status = document.querySelector('#status');
+  const list = document.querySelector('#videos');
   try {
-    const response = await fetch('/api/videos');
-    if (!response.ok) throw Error();
+    const response = await fetch('/api/videos', { credentials: 'same-origin' });
+    if (!response.ok) throw new Error(`HTTP ${response.status}`);
     const videos = await response.json();
-    const player = document.querySelector('#player');
-    if (player) {
+    if (!Array.isArray(videos)) throw new Error('Invalid response');
+    if (!list) {
       const id = location.pathname.split('/').pop();
-      const video = videos.find(v => v.id === id);
-      if (!video) throw Error();
+      const video = videos.find(item => item.id === id);
+      if (!video) { status.textContent = '找不到此视频，可能已被移除。'; return; }
       document.querySelector('#title').textContent = video.name;
-      player.src = `/media/${id}`;
-      document.querySelector('#download').href = `/download/${id}`;
+      const player = document.querySelector('#player');
+      player.src = `/api/videos/${encodeURIComponent(id)}/stream`;
+      document.querySelector('#download').href = `/api/videos/${encodeURIComponent(id)}/download`;
       player.addEventListener('error', () => { status.textContent = '无法播放此编码或文件，请下载原文件。'; });
       status.textContent = '';
       return;
     }
-    status.textContent = videos.length ? `${videos.length} 个视频` : '还没有视频。';
+    list.replaceChildren();
+    if (!videos.length) { status.textContent = '还没有公开视频。'; return; }
+    status.textContent = `${videos.length} 个视频`;
     for (const video of videos) {
       const article = document.createElement('article');
-      const title = document.createElement('h2');
-      title.textContent = video.name;
+      article.className = 'video-card';
+      const title = document.createElement('h2'); title.textContent = video.name;
       const size = document.createElement('p');
       size.textContent = `${(video.size / 1024 / 1024).toFixed(1)} MiB · ${new Date(video.created_at).toLocaleString()}`;
-      article.append(title, size);
-      for (const [label, href] of [['播放', `/watch/${video.id}`], ['下载原文件', `/download/${video.id}`]]) {
-        const link = document.createElement('a'); link.textContent = label; link.href = href; article.append(link);
+      const actions = document.createElement('div'); actions.className = 'actions';
+      for (const [label, href] of [['播放', `/watch/${encodeURIComponent(video.id)}`], ['下载原文件', `/api/videos/${encodeURIComponent(video.id)}/download`]]) {
+        const link = document.createElement('a'); link.className = 'button-link'; link.textContent = label; link.href = href; actions.append(link);
       }
-      document.querySelector('#videos').append(article);
+      article.append(title, size, actions); list.append(article);
     }
-  } catch { status.textContent = '读取视频失败，请稍后重试。'; }
+  } catch { status.textContent = '读取视频失败，请检查网络连接后重试。'; }
 }
 load();

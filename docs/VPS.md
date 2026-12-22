@@ -21,7 +21,7 @@ sudo install -m 600 /dev/null /etc/video-up.env
 sudoedit /etc/video-up.env
 ```
 
-环境文件只填入 `.env.example` 的非秘密变量：PORT=3000、DATA_DIR=/var/lib/video-up、PUBLIC_ORIGIN=https://实际域名。原生/systemd 固定 `LISTEN_MODE=loopback` 并只绑定 `127.0.0.1`：单元调用独立 `server-native.js`，它在读取 `/etc/video-up.env` 后强制覆盖 `LISTEN_MODE`，故环境文件中的 `LISTEN_MODE=container` 或 HOST 无法覆盖。不要在环境文件、argv、日志、Web 根目录、Git 或交付包中放管理员凭据；服务停止且尚未公网开放时，以 video-up 运行账户附接 TTY 执行 `npm run credentials -- initialize /var/lib/video-up`。丢失密码时先停止服务、审计没有其他 writer/instance.lock，再用同一受控 TTY 执行 `npm run credentials -- reset /var/lib/video-up`。EnvironmentFile 仅使用 systemd 支持的 `KEY=value` 语法，含特殊字符时正确引用，勿使用 shell 表达式。
+环境文件只填入 `.env.example` 的非秘密变量：PORT=3000、SQLITE_DIR=/var/lib/video-up/sqlite、MEDIA_DIR=/var/lib/video-up/media、PUBLIC_ORIGIN=https://实际域名。原生/systemd 固定 `LISTEN_MODE=loopback` 并只绑定 `127.0.0.1`：单元调用独立 `server-native.js`，它在读取 `/etc/video-up.env` 后强制覆盖 `LISTEN_MODE`，故环境文件中的 `LISTEN_MODE=container` 或 HOST 无法覆盖。不要在环境文件、argv、日志、Web 根目录、Git 或交付包中放管理员凭据；服务停止且尚未公网开放时，以 video-up 运行账户附接 TTY 执行 `npm run credentials -- initialize /var/lib/video-up`。丢失密码时先停止服务、审计没有其他 writer/instance.lock，再用同一受控 TTY 执行 `npm run credentials -- reset /var/lib/video-up`。凭据工具使用环境中的 SQLITE_DIR/MEDIA_DIR；DATA_DIR 是服务锁和旧布局迁移根目录，未设置新变量时才映射为 sqlite/media 子目录。EnvironmentFile 仅使用 systemd 支持的 `KEY=value` 语法，含特殊字符时正确引用，勿使用 shell 表达式。
 
 ```sh
 sudo cp deploy/video-up.service /etc/systemd/system/video-up.service
@@ -31,13 +31,13 @@ sudo systemctl status video-up
 curl --fail http://127.0.0.1:3000/readyz
 ```
 
-服务只写 `/var/lib/video-up`，`UMask=0077`，不以 root 运行。若更改 DATA_DIR，需同步修改 service 的 ReadWritePaths 和目录权限。磁盘不足或原生模块加载失败时查看 `journalctl -u video-up`，程序不记录认证头或原文件上传内容；不要为排障打开含 Authorization 的调试日志。
+服务写 `/var/lib/video-up` 下的 SQLITE_DIR、MEDIA_DIR 及锁，`UMask=0077`，不以 root 运行。DATA_DIR 及默认 sqlite/media 子目录会收紧为 0700；显式配置的 SQLITE_DIR/MEDIA_DIR 父目录由运维方管理，程序保留其权限，media 下 files/staging 子目录收紧为 0700，SQLite 主文件收紧为 0600。若更改这些路径，需同步修改 service 的 ReadWritePaths 和属主。磁盘不足或原生模块加载失败时查看 `journalctl -u video-up`，程序不记录 Cookie、认证头或原文件上传内容。
 
 不要把应用 3000 端口发布到公网：Nginx 应连接 `127.0.0.1:3000` 并独占公网 80/443 TLS/HSTS 入口。容器模式只为容器网络反代所需；`docker run -p 3000:3000` 或改写 Compose ports/LISTEN_MODE 可绕过此契约，必须禁止。部署验收检查 `ss -ltnp | grep :3000`、`docker port <container>`（如使用 Docker）和 `nginx -T`，确认 3000 只绑定 loopback，Nginx 配置仍代理 loopback。
 
 ## Nginx 和 HTTPS
 
-先将 `deploy/nginx-http.conf` 的域名全部替换，再安装为 `/etc/nginx/sites-available/video-up` 并启用该站点；不要覆盖本机其他站点。若域名已被其他站点使用，先人工核对冲突。该 bootstrap 只允许 ACME，其余返回 404，避免 Basic 凭据在 HTTP 上传输。
+先将 `deploy/nginx-http.conf` 的域名全部替换，再安装为 `/etc/nginx/sites-available/video-up` 并启用该站点；不要覆盖本机其他站点。若域名已被其他站点使用，先人工核对冲突。该 bootstrap 只允许 ACME，其余返回 404，避免登录凭据在 HTTP 上传输。
 
 ```sh
 sudo install -d -m 755 /var/www/letsencrypt
@@ -81,7 +81,7 @@ sudo journalctl -u video-up -n 100 --no-pager
 
 ## 备份与恢复
 
-不在线直接复制一个 SQLite 主文件。单管理员的简单可靠流程：停止服务，确认已停止，然后一起备份整个 DATA_DIR（含 videos.sqlite 及可能存在的 -wal/-shm、files/staging）和对应源代码版本；数据库仅含密码哈希，密码本身从不进入环境文件或备份。备份放在其他磁盘/主机并限制权限。
+不在线直接复制一个 SQLite 主文件。单管理员的简单可靠流程：停止服务，确认已停止，然后一起备份 DATA_DIR（含锁）及 SQLITE_DIR/MEDIA_DIR（含 videos.sqlite 及可能存在的 -wal/-shm、files/staging）和对应源代码版本；数据库仅含密码哈希，密码本身从不进入环境文件或备份。备份放在其他磁盘/主机并限制权限。
 
 ```sh
 sudo systemctl stop video-up
