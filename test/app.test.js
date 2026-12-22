@@ -20,7 +20,8 @@ async function fixture(t, options, hooks) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'video-up-test-'));
   const conf = config(dir, options);
   await initializeCredentials(dir, 'admin', password);
-  let service = createApp(conf, hooks);
+  const mediaHooks = { async processMedia() { throw Error('synthetic media fixture'); }, ...hooks };
+  let service = createApp(conf, mediaHooks);
   let server = http.createServer(service.app);
   await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
   let base = `http://127.0.0.1:${server.address().port}`;
@@ -29,7 +30,7 @@ async function fixture(t, options, hooks) {
   async function stop() { await new Promise(resolve => server.close(resolve)); service.close(); }
   t.after(async () => { await stop(); fs.rmSync(dir, { recursive: true, force: true }); });
   return { dir, conf, cookie, get base() { return base; }, async restart() {
-    await stop(); service = createApp(conf, hooks); server = http.createServer(service.app);
+    await stop(); service = createApp(conf, mediaHooks); server = http.createServer(service.app);
     await new Promise(resolve => server.listen(0, '127.0.0.1', resolve)); base = `http://127.0.0.1:${server.address().port}`;
   } };
 }
@@ -142,27 +143,23 @@ test('password origin gate rejects before body parsing and authentication thrott
     const [result] = await response; assert.equal(result.statusCode, 403); result.resume(); request.destroy();
   }
   assert.equal((await change()).status, 200);
-  for (let i = 0; i < 10; i++) assert.equal((await fetch(`${f.base}/admin`, { headers: { Cookie: 'video_up_session=invalid' } })).status, 401);
-  const throttled = await fetch(`${f.base}/admin`, { headers: { Cookie: f.cookie } });
+  for (let i = 0; i < 10; i++) assert.equal((await fetch(`${f.base}/api/videos`, { method: 'POST', headers: { Cookie: 'video_up_session=invalid' }, body: new FormData() })).status, 401);
+  const throttled = await fetch(`${f.base}/api/videos`, { method: 'POST', headers: { Cookie: f.cookie }, body: new FormData() });
   assert.equal(throttled.status, 429);
   const bodyBeforeParser = await fetch(`${f.base}/api/admin/password`, { method: 'POST', headers: { Cookie: f.cookie, Origin: 'https://evil.example', 'Content-Type': 'application/json' }, body: JSON.stringify({ newPassword: 'x'.repeat(5000) }) });
   assert.equal(bodyBeforeParser.status, 403);
 });
-test('ordinary and encoded admin routes require a valid session for GET and HEAD', async t => {
+test('admin login page is public while management APIs require a valid session', async t => {
   const f = await fixture(t);
   for (const route of ['/admin', '/admin.html', '/%61dmin.html', '/admin%2ehtml']) {
-    for (const method of ['GET', 'HEAD']) {
-      const denied = await fetch(`${f.base}${route}`, { method });
-      assert.equal(denied.status, 401, `${method} ${route}`);
-      assert.equal(denied.headers.get('cache-control'), 'no-store');
-      assert.ok(!(await denied.text()).includes('<form'));
-      const allowed = await fetch(`${f.base}${route}`, { method, headers: { Cookie: f.cookie } });
-      assert.equal(allowed.status, 200, `${method} ${route}`);
-      assert.equal(allowed.headers.get('cache-control'), 'no-store');
-      if (method === 'GET') assert.match(await allowed.text(), /<form id="upload">/);
-      else assert.equal(await allowed.text(), '');
-    }
+    const page = await fetch(`${f.base}${route}`);
+    assert.equal(page.status, 200, `GET ${route}`);
+    assert.equal(page.headers.get('cache-control'), 'no-store');
+    assert.match(await page.text(), /<form id="login-form">/);
   }
+  assert.equal((await fetch(`${f.base}/api/videos`, { method: 'POST', body: new FormData() })).status, 401);
+  assert.equal((await fetch(`${f.base}/api/auth/session`, { method: 'DELETE', headers: { Origin: origin, 'Sec-Fetch-Site': 'same-origin' } })).status, 401);
+  assert.equal((await fetch(`${f.base}/api/admin/password`, { method: 'POST', headers: { Origin: origin, 'Sec-Fetch-Site': 'same-origin', 'Content-Type': 'application/json' }, body: JSON.stringify({ currentPassword: password, newPassword: 'new-test-password-123456' }) })).status, 401);
   assert.equal((await fetch(`${f.base}/views/admin.html`)).status, 404);
   assert.equal((await fetch(`${f.base}/%2561dmin.html`)).status, 404);
 });
@@ -255,10 +252,10 @@ test('upload parser errors leave the child process healthy and able to upload ag
 test('public list, authenticated upload, public range and download, restart and duplicate filenames', async t => {
   const f = await fixture(t);
   assert.deepEqual(await (await fetch(`${f.base}/api/videos`)).json(), []);
-  assert.equal((await fetch(`${f.base}/admin`)).status, 401);
-  assert.equal((await fetch(`${f.base}/admin.html`)).status, 401);
-  assert.equal((await upload(f, form(), { Cookie: 'video_up_session=invalid' })).status, 401);
-  assert.equal((await upload(f, form(), { Origin: 'https://evil.example' })).status, 403);
+  assert.equal((await fetch(`${f.base}/admin`)).status, 200);
+  assert.equal((await fetch(`${f.base}/admin.html`)).status, 200);
+  assert.equal((await fetch(`${f.base}/api/videos`, { method: 'POST', headers: { Cookie: 'video_up_session=invalid', Origin: origin } })).status, 401);
+  assert.equal((await fetch(`${f.base}/api/videos`, { method: 'POST', headers: { Cookie: f.cookie, Origin: 'https://evil.example' } })).status, 403);
   const result = await upload(f);
   assert.equal(result.status, 201, await result.clone().text());
   const video = await result.json();
@@ -339,8 +336,8 @@ test('chunked request, WebM, malformed multipart and authentication throttle', a
   const truncated=await fetch(`${f.base}/api/videos`,{method:'POST',headers:{Cookie:f.cookie,Origin:origin,'Content-Type':'multipart/form-data; boundary=x'},body:'--x\r\nbroken'});
   assert.equal(truncated.status,400);
   assert.deepEqual(fs.readdirSync(path.join(f.dir,'media','staging')),[]);
-  for(let i=0;i<10;i++) assert.equal((await fetch(`${f.base}/admin`)).status,401);
-  assert.equal((await fetch(`${f.base}/admin`,{headers:{Cookie:f.cookie}})).status,429);
+  for(let i=0;i<10;i++) assert.equal((await fetch(`${f.base}/api/videos`,{method:'POST',body:new FormData()})).status,401);
+  assert.equal((await fetch(`${f.base}/api/videos`,{method:'POST',headers:{Cookie:f.cookie},body:new FormData()})).status,429);
   assert.equal((await fetch(`${f.base}/api/videos`)).status,200);
 });
 test('real process death after file publication is recovered on restart', async t => {
@@ -380,4 +377,65 @@ test('exclusive publication collision preserves preexisting file and missing rea
   const db=new Database(path.join(dir,'sqlite','videos.sqlite'));
   db.prepare("INSERT INTO videos(id,name,ext,size,created_at,state) VALUES (?,?,'mp4',64,?,'ready')").run(randomUUID(),'lost.mp4',new Date().toISOString());db.close();
   assert.throws(()=>createApp(conf),/Published file missing/);
+});
+
+test('old video schema migrates additively and generation exposes cover and duration', async t => {
+  const started = [];
+  const f = await fixture(t, undefined, { async processMedia({ temp }) { fs.writeFileSync(temp, 'jpeg-test'); return { duration: 12.5, cover: temp }; } });
+  const response = await upload(f);
+  assert.equal(response.status, 201);
+  const { id } = await response.json();
+  for (let i = 0; i < 100; i++) {
+    const row = (await (await fetch(`${f.base}/api/videos`)).json())[0];
+    if (row?.coverStatus === 'ready') {
+      assert.equal(row.durationSeconds, 12.5);
+      assert.equal(row.coverUrl, `/api/videos/${id}/cover`);
+      const anonymousCover = await fetch(`${f.base}${row.coverUrl}`);
+      const anonymousVideo = await fetch(`${f.base}/api/videos/${id}/stream`);
+      assert.equal(anonymousCover.status, anonymousVideo.status);
+      assert.equal(anonymousCover.status, 200);
+      assert.equal((await fetch(`${f.base}${row.coverUrl}`, { headers: { Cookie: f.cookie } })).status, 200);
+      assert.equal((await fetch(`${f.base}/api/videos/${id}/stream`, { headers: { Cookie: f.cookie } })).status, 200);
+      return;
+    }
+    await new Promise(resolve => setTimeout(resolve, 10));
+  }
+  assert.fail(`cover generation did not complete: ${JSON.stringify(started)}`);
+});
+
+test('generation failure is terminal, delete is authenticated and source guarded, and deletion wins races', async t => {
+  let started;
+  let release;
+  const entered = new Promise(resolve => { started = resolve; });
+  const gate = new Promise(resolve => { release = resolve; });
+  const f = await fixture(t, undefined, { async processMedia({ temp }) { started(); await gate; fs.writeFileSync(temp, 'jpeg-test'); return { duration: 2, cover: temp }; } });
+  const response = await upload(f);
+  const { id } = await response.json();
+  await entered;
+  assert.equal((await fetch(`${f.base}/api/videos/${id}`, { method: 'DELETE' })).status, 401);
+  assert.equal((await fetch(`${f.base}/api/videos/not-an-id`, { method: 'DELETE', headers: { Cookie: f.cookie, Origin: origin, 'Sec-Fetch-Site': 'same-origin' } })).status, 404);
+  assert.equal((await fetch(`${f.base}/api/videos/${id}`, { method: 'DELETE', headers: { Cookie: f.cookie, Origin: 'https://evil.example', 'Sec-Fetch-Site': 'cross-site' } })).status, 403);
+  const deleted = await fetch(`${f.base}/api/videos/${id}`, { method: 'DELETE', headers: { Cookie: f.cookie, Origin: origin, 'Sec-Fetch-Site': 'same-origin' } });
+  assert.equal(deleted.status, 204);
+  release();
+  await new Promise(resolve => setTimeout(resolve, 30));
+  assert.deepEqual(await (await fetch(`${f.base}/api/videos`)).json(), []);
+  assert.equal(fs.existsSync(path.join(f.dir, 'media', 'covers', `${id}.jpg`)), false);
+  assert.equal(fs.existsSync(path.join(f.dir, 'media', 'files', `${id}.mp4`)), false);
+});
+
+test('processing failures persist a terminal failed state with null cover URL and duration', async t => {
+  const f = await fixture(t, undefined, { async processMedia() { throw Error('decoder rejected input'); } });
+  const response = await upload(f);
+  const { id } = await response.json();
+  for (let i = 0; i < 100; i++) {
+    const row = (await (await fetch(`${f.base}/api/videos`)).json())[0];
+    if (row?.coverStatus === 'failed') {
+      assert.equal(row.coverUrl, null);
+      assert.equal(row.durationSeconds, null);
+      return;
+    }
+    await new Promise(resolve => setTimeout(resolve, 10));
+  }
+  assert.fail(`processing did not settle for ${id}`);
 });

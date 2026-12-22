@@ -25,8 +25,13 @@ async function load() {
       const article = document.createElement('article');
       article.className = 'video-card';
       const title = document.createElement('h2'); title.textContent = video.name;
+      if (video.coverUrl) {
+        const cover = document.createElement('img'); cover.src = video.coverUrl; cover.alt = `封面：${video.name}`; cover.loading = 'lazy'; cover.decoding = 'async';
+        article.append(cover);
+      }
+      const duration = Number.isFinite(video.durationSeconds) ? ` · ${Math.floor(video.durationSeconds / 60)}:${String(Math.floor(video.durationSeconds % 60)).padStart(2, '0')}` : '';
       const size = document.createElement('p');
-      size.textContent = `${(video.size / 1024 / 1024).toFixed(1)} MiB · ${new Date(video.created_at).toLocaleString()}`;
+      size.textContent = `${(video.size / 1024 / 1024).toFixed(1)} MiB${duration} · ${new Date(video.created_at).toLocaleString()}`;
       const actions = document.createElement('div'); actions.className = 'actions';
       for (const [label, href] of [['播放', `/watch/${encodeURIComponent(video.id)}`], ['下载原文件', `/api/videos/${encodeURIComponent(video.id)}/download`]]) {
         const link = document.createElement('a'); link.className = 'button-link'; link.textContent = label; link.href = href; actions.append(link);

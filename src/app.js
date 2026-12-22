@@ -9,6 +9,9 @@ import os from 'node:os';
 import { Transform } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import { fileURLToPath } from 'node:url';
+import { execFile } from 'node:child_process';
+import { promisify } from 'node:util';
+const runFile = promisify(execFile);
 
 const MAX = 2 ** 31;
 const idPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
@@ -115,6 +118,7 @@ function initializeDirs(root, configured = storagePaths(root)) {
   ensureDirectory(paths.mediaDir, privateMedia);
   ensureDirectory(path.join(paths.mediaDir, 'files'), true);
   ensureDirectory(path.join(paths.mediaDir, 'staging'), true);
+  ensureDirectory(path.join(paths.mediaDir, 'covers'), true);
   const oldDb = path.join(root, 'videos.sqlite'), newDb = path.join(paths.databaseDir, 'videos.sqlite');
   if (fs.existsSync(oldDb) && !fs.existsSync(newDb)) relocate(oldDb, newDb);
   for (const suffix of ['-wal', '-shm']) {
@@ -204,6 +208,7 @@ export function createApp(config, hooks = {}) {
       const p = path.join(mediaDir, dir);
       ensureDirectory(p, true);
     }
+    ensureDirectory(path.join(mediaDir, 'covers'), true);
     const databasePath = path.join(databaseDir, 'videos.sqlite');
     if (fs.existsSync(databasePath) && fs.lstatSync(databasePath).isSymbolicLink()) throw Error('Unsafe database');
     db = new Database(databasePath);
@@ -214,6 +219,9 @@ export function createApp(config, hooks = {}) {
       id TEXT PRIMARY KEY, name TEXT NOT NULL, ext TEXT NOT NULL,
       size INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL,
       state TEXT NOT NULL CHECK(state IN ('uploading','ready')))`);
+    const videoColumns = new Set(db.prepare('PRAGMA table_info(videos)').all().map(column => column.name));
+    if (!videoColumns.has('duration_seconds')) db.exec('ALTER TABLE videos ADD COLUMN duration_seconds REAL');
+    if (!videoColumns.has('cover_status')) db.exec("ALTER TABLE videos ADD COLUMN cover_status TEXT NOT NULL DEFAULT 'pending' CHECK(cover_status IN ('pending','ready','failed'))");
     db.exec(`CREATE TABLE IF NOT EXISTS credentials (
       id INTEGER PRIMARY KEY CHECK(id=1), username TEXT NOT NULL UNIQUE,
       password_hash TEXT NOT NULL, password_version INTEGER NOT NULL,
@@ -269,9 +277,9 @@ export function createApp(config, hooks = {}) {
   function auth(req, res, next) {
     authenticate(req, res).then(result => { if (result) next(); }).catch(next);
   }
-  const list = db.prepare("SELECT id,name,ext,size,created_at FROM videos WHERE state='ready' ORDER BY created_at DESC,id DESC");
+  const list = db.prepare("SELECT id,name,ext,size,created_at,duration_seconds,cover_status FROM videos WHERE state='ready' ORDER BY created_at DESC,id DESC");
   const find = db.prepare("SELECT * FROM videos WHERE id=? AND state='ready'");
-  app.get('/api/videos', (req, res) => res.set('Cache-Control', 'no-store').json(list.all()));
+  app.get('/api/videos', (req, res) => res.set('Cache-Control', 'no-store').json(list.all().map(row => ({ id: row.id, name: row.name, ext: row.ext, size: row.size, created_at: row.created_at, coverUrl: row.cover_status === 'ready' ? `/api/videos/${row.id}/cover` : null, durationSeconds: row.duration_seconds == null ? null : row.duration_seconds, coverStatus: row.cover_status }))));
   // Liveness is process-only; readiness verifies initialized SQLite metadata is readable.
   app.get('/healthz', (req, res) => res.json({ status: 'ok' }));
   app.get('/readyz', (req, res) => {
@@ -318,7 +326,7 @@ export function createApp(config, hooks = {}) {
   // Keep the page outside the static tree so no static URL can expose it.
   app.get('/:page', (req, res, next) => {
     if (!['admin', 'admin.html'].includes(req.params.page.toLowerCase())) return next();
-    auth(req, res, () => res.sendFile(adminPage));
+    res.set('Cache-Control', 'no-store').sendFile(adminPage);
   });
   app.get('/watch/:id', (req, res) => {
     if (!idPattern.test(req.params.id) || !find.get(req.params.id)) return res.sendStatus(404);
@@ -337,6 +345,84 @@ export function createApp(config, hooks = {}) {
   }; }
   app.get(['/api/videos/:id/stream', '/media/:id'], media(false));
   app.get(['/api/videos/:id/download', '/download/:id'], media(true));
+  const queued = new Set();
+  const mediaQueue = [];
+  let runningMedia = 0;
+  function scheduleMedia(id) {
+    if (closed || queued.has(id)) return;
+    queued.add(id); mediaQueue.push(id); pumpMedia();
+  }
+  async function processMedia(id) {
+    if (closed) return;
+    const row = db.prepare("SELECT ext FROM videos WHERE id=? AND state='ready'").get(id);
+    if (!row) return;
+    const input = path.join(mediaDir, 'files', `${id}.${row.ext}`);
+    const coverDir = path.join(mediaDir, 'covers');
+    const temp = path.join(coverDir, `.${id}.${randomUUID()}.tmp.jpg`);
+    try {
+      let duration, cover;
+      if (hooks.processMedia) ({ duration, cover } = await hooks.processMedia({ id, input, temp, ext: row.ext }));
+      else {
+        const probe = await runFile('ffprobe', ['-v', 'error', '-show_entries', 'format=duration', '-of', 'default=noprint_wrappers=1:nokey=1', input], { timeout: 120000, maxBuffer: 1024 * 1024 });
+        duration = Number(probe.stdout.trim());
+        if (!Number.isFinite(duration) || duration <= 0) throw Error('Invalid media duration');
+        const seek = Math.min(1, duration * 0.1);
+        await runFile('ffmpeg', ['-nostdin', '-v', 'error', '-ss', String(seek), '-i', input, '-frames:v', '1', '-vf', 'scale=480:-2', '-q:v', '4', '-y', temp], { timeout: 120000, maxBuffer: 1024 * 1024 });
+        cover = temp;
+      }
+      if (closed) return;
+      if (!Number.isFinite(duration) || duration <= 0 || !cover || !fs.existsSync(cover)) throw Error('Media processing failed');
+      const finalCover = path.join(coverDir, `${id}.jpg`);
+      const fd = fs.openSync(cover, 'r'); try { fs.fsyncSync(fd); } finally { fs.closeSync(fd); }
+      db.exec('BEGIN IMMEDIATE');
+      try {
+        const live = db.prepare("SELECT cover_status FROM videos WHERE id=? AND state='ready'").get(id);
+        if (live?.cover_status === 'pending') {
+          fs.rmSync(finalCover, { force: true }); // remove an orphan left by a crash before the SQLite commit
+          fs.linkSync(cover, finalCover);
+          if (process.platform !== 'win32') { const directory = fs.openSync(coverDir, 'r'); try { fs.fsyncSync(directory); } finally { fs.closeSync(directory); } }
+          db.prepare("UPDATE videos SET duration_seconds=?,cover_status='ready' WHERE id=? AND state='ready' AND cover_status='pending'").run(duration, id);
+        }
+        db.exec('COMMIT');
+      } catch (error) { try { db.exec('ROLLBACK'); } catch {} throw error; }
+    } catch {
+      if (!closed) db.prepare("UPDATE videos SET cover_status='failed',duration_seconds=NULL WHERE id=? AND state='ready' AND cover_status='pending'").run(id);
+    } finally { fs.rmSync(temp, { force: true }); }
+  }
+  function pumpMedia() {
+    while (!closed && runningMedia < 2 && mediaQueue.length) {
+      const id = mediaQueue.shift(); runningMedia++;
+      processMedia(id).catch(() => {}).finally(() => { runningMedia--; queued.delete(id); pumpMedia(); });
+    }
+  }
+  function backfillMedia() {
+    if (closed) return;
+    const batch = db.prepare("SELECT id FROM videos WHERE state='ready' AND cover_status='pending' ORDER BY created_at,id LIMIT 20").all();
+    for (const row of batch) scheduleMedia(row.id);
+    if (batch.length === 20) setTimeout(backfillMedia, 25).unref();
+  }
+  setImmediate(backfillMedia);
+  app.get('/api/videos/:id/cover', (req, res) => {
+    const row = idPattern.test(req.params.id) && find.get(req.params.id);
+    if (!row || row.cover_status !== 'ready') return res.sendStatus(404);
+    const filename = path.join(mediaDir, 'covers', `${row.id}.jpg`);
+    try { const stat = fs.lstatSync(filename); if (!stat.isFile() || stat.isSymbolicLink()) return res.sendStatus(404); }
+    catch { return res.sendStatus(404); }
+    res.type('image/jpeg').set('Cache-Control', 'public, max-age=31536000, immutable').sendFile(filename);
+  });
+  app.delete('/api/videos/:id', auth, passwordOriginGate, (req, res) => {
+    if (!idPattern.test(req.params.id)) return res.sendStatus(404);
+    const id = req.params.id;
+    db.exec('BEGIN IMMEDIATE');
+    try { db.prepare('DELETE FROM videos WHERE id=?').run(id); db.exec('COMMIT'); }
+    catch (error) { try { db.exec('ROLLBACK'); } catch {} throw error; }
+    // The row is gone before file cleanup, so a running worker cannot publish a cover afterwards.
+    fs.rmSync(path.join(mediaDir, 'files', `${id}.mp4`), { force: true });
+    fs.rmSync(path.join(mediaDir, 'files', `${id}.webm`), { force: true });
+    fs.rmSync(path.join(mediaDir, 'covers', `${id}.jpg`), { force: true });
+    res.sendStatus(204);
+  });
+
 
   function passwordOriginGate(req, res, next) {
     // This is intentionally before every body parser: hostile cross-origin bodies are never consumed.
@@ -449,6 +535,7 @@ export function createApp(config, hooks = {}) {
       hooks.beforePublish?.({ id, finalPath, db });
       db.prepare("UPDATE videos SET size=?,state='ready' WHERE id=?").run(result.size, id);
       published = true;
+      scheduleMedia(id);
       res.status(201).json({ id, name: result.name, ext: result.ext, size: result.size });
     } catch (error) {
       res.set('Connection', 'close');
