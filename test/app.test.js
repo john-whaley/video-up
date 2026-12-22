@@ -9,7 +9,8 @@ import Database from 'better-sqlite3';
 import { randomUUID } from 'node:crypto';
 import { spawn } from 'node:child_process';
 import { pathToFileURL } from 'node:url';
-import { createApp, readConfig } from '../src/app.js';
+import { createApp, readConfig, initializeCredentials, resetCredentials } from '../src/app.js';
+import { nativeEnvironment } from '../src/server-native.js';
 
 const password = 'test-only-password-123456';
 const origin = 'http://127.0.0.1';
@@ -19,6 +20,7 @@ function config(dir, options = {}) { return readConfig({ ADMIN_USERNAME: 'admin'
 async function fixture(t, options, hooks) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'video-up-test-'));
   const conf = config(dir, options);
+  await initializeCredentials(dir, 'admin', password);
   let service = createApp(conf, hooks);
   let server = http.createServer(service.app);
   await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
@@ -45,6 +47,96 @@ test('configuration fails closed and bounds are exact', () => {
   assert.throws(() => config(dir, { PUBLIC_ORIGIN: 'http://example.com' }));
   assert.throws(() => config(dir, { MAX_UPLOAD_BYTES: '2147483649' }));
   assert.equal(config(dir, { MAX_UPLOAD_BYTES: '2147483648' }).maxBytes, 2147483648);
+  assert.equal(config(dir).listenHost, '127.0.0.1');
+  assert.equal(config(dir, { LISTEN_MODE: 'loopback' }).listenHost, '127.0.0.1');
+  assert.equal(config(dir, { LISTEN_MODE: 'container' }).listenHost, '0.0.0.0');
+  for (const LISTEN_MODE of ['0.0.0.0', '::', '198.51.100.7', '2001:db8::7']) assert.throws(() => config(dir, { LISTEN_MODE }), /Invalid listen mode/);
+  for (const HOST of ['0.0.0.0', '::', '198.51.100.7', '2001:db8::7']) assert.equal(config(dir, { HOST }).listenHost, '127.0.0.1');
+});
+test('container exposure is loopback-only and cannot reintroduce HOST override', () => {
+  const dockerfile = fs.readFileSync('Dockerfile', 'utf8');
+  const compose = fs.readFileSync('compose.acceptance.yaml', 'utf8');
+  const envExample = fs.readFileSync('.env.example', 'utf8');
+  assert.ok(!/\bHOST=/.test(dockerfile)); assert.ok(!/\bHOST=/.test(compose)); assert.ok(!/^HOST=/m.test(envExample));
+  assert.match(dockerfile, /LISTEN_MODE=container/); assert.match(compose, /LISTEN_MODE: container/);
+  assert.match(compose, /127\.0\.0\.1:3000:3000/); assert.ok(!compose.includes('0.0.0.0:3000:3000'));
+});
+test('systemd forces loopback after importing its environment file', () => {
+  const unit = fs.readFileSync('deploy/video-up.service', 'utf8');
+  const imported = 'LISTEN_MODE=container\nHOST=0.0.0.0\n';
+  assert.match(imported, /LISTEN_MODE=container/); assert.match(imported, /HOST=0\.0\.0\.0/);
+  assert.match(unit, /EnvironmentFile=\/etc\/video-up\.env/);
+  assert.match(unit, /ExecStart=\/usr\/bin\/node src\/server-native\.js/);
+  assert.equal(config(path.resolve('test-data'), nativeEnvironment({ LISTEN_MODE: 'container', HOST: '0.0.0.0' })).listenHost, '127.0.0.1');
+  assert.equal(config(path.resolve('test-data'), { LISTEN_MODE: 'container' }).listenHost, '0.0.0.0');
+});
+test('liveness and readiness distinguish SQLite storage availability', async t => {
+  const f = await fixture(t);
+  assert.equal((await fetch(`${f.base}/healthz`)).status, 200);
+  assert.equal((await fetch(`${f.base}/readyz`)).status, 200);
+  const storage = new Database(path.join(f.dir, 'videos.sqlite'));
+  try {
+    storage.exec('ALTER TABLE credentials RENAME TO unavailable_credentials');
+    assert.equal((await fetch(`${f.base}/healthz`)).status, 200);
+    const unavailable = await fetch(`${f.base}/readyz`);
+    assert.equal(unavailable.status, 503); assert.deepEqual(await unavailable.json(), { error: 'Storage unavailable' });
+    storage.exec('ALTER TABLE unavailable_credentials RENAME TO credentials');
+  } finally { storage.close(); }
+  assert.equal((await fetch(`${f.base}/readyz`)).status, 200);
+});
+test('acceptance Compose keeps readiness and repeatable least-privilege volume initialization', () => {
+  const compose = fs.readFileSync('compose.acceptance.yaml', 'utf8');
+  assert.match(compose, /cap_drop: \[ALL\]/); assert.match(compose, /cap_add: \[CHOWN\]/);
+  assert.ok(!compose.includes('DAC_OVERRIDE')); assert.ok(!compose.includes('chown -R'));
+  assert.match(compose, /chown 0:0 \/var\/lib\/video-up-volume\/data/);
+  assert.match(compose, /chown 10001:10001 \/var\/lib\/video-up-volume\/data/);
+  const dockerfile = fs.readFileSync('Dockerfile', 'utf8');
+  assert.match(dockerfile, /127\.0\.0\.1:3000\/readyz/); assert.ok(!dockerfile.includes('127.0.0.1:3000/healthz'));
+});
+test('offline initialization refuses overwrite and password change is strict and atomic', async t => {
+  const f = await fixture(t);
+  const change = (oldPassword, newPassword, extra = {}) => fetch(`${f.base}/admin/password`, { method: 'POST', headers: { Authorization: `Basic ${Buffer.from(`admin:${oldPassword}`).toString('base64')}`, Origin: origin, 'Sec-Fetch-Site': 'same-origin', 'Content-Type': 'application/json', ...extra }, body: JSON.stringify({ newPassword, confirmPassword: newPassword }) });
+  assert.equal((await change(password, 'new-test-password-123456')).status, 200);
+  const old = await fetch(`${f.base}/admin`, { headers: { Authorization: auth } });
+  assert.equal(old.status, 401); assert.match(old.headers.get('www-authenticate'), /^Basic /);
+  assert.equal((await change('new-test-password-123456', 'other-password-123456', { Origin: 'https://evil.example' })).status, 403);
+  assert.equal((await fetch(`${f.base}/admin/password`, { method: 'POST', headers: { Authorization: `Basic ${Buffer.from('admin:new-test-password-123456').toString('base64')}`, Origin: origin, 'Content-Type': 'application/json' }, body: JSON.stringify({ newPassword: 'other-password-123456', confirmPassword: 'other-password-123456' }) })).status, 403);
+  assert.equal((await change('wrong-password-123456', 'other-password-123456')).status, 401);
+  assert.equal((await change('new-test-password-123456', 'short')).status, 400);
+  assert.equal((await change('new-test-password-123456', `valid-password-${'a'.repeat(250)}\u0000`)).status, 400);
+  const huge = await fetch(`${f.base}/admin/password`, { method: 'POST', headers: { Authorization: `Basic ${Buffer.from('admin:new-test-password-123456').toString('base64')}`, Origin: origin, 'Sec-Fetch-Site': 'same-origin', 'Content-Type': 'application/json' }, body: JSON.stringify({ newPassword: 'x'.repeat(5000) }) });
+  assert.equal(huge.status, 413);
+  const [first, second] = await Promise.all([change('new-test-password-123456', 'concurrent-password-123456'), change('new-test-password-123456', 'concurrent-password-abcdef')]);
+  assert.deepEqual([first.status, second.status].sort(), [200, 409]);
+  await assert.rejects(initializeCredentials(f.dir, 'admin', 'cannot-overwrite-password-123456'));
+});
+test('offline reset replaces only the credential hash after writers are stopped', async t => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'video-up-reset-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  await initializeCredentials(dir, 'admin', password);
+  await resetCredentials(dir, 'recovered-password-123456');
+  const db = new Database(path.join(dir, 'videos.sqlite'));
+  const row = db.prepare('SELECT username,password_hash,password_version,changed_at FROM credentials WHERE id=1').get();
+  const audit = db.prepare('SELECT action,username,occurred_at FROM credential_audit ORDER BY id').all(); db.close();
+  assert.equal(row.username, 'admin'); assert.equal(row.password_version, 2); assert.ok(row.changed_at);
+  assert.match(row.password_hash, /"kdf":"scrypt"/); assert.ok(!row.password_hash.includes('recovered-password-123456'));
+  assert.deepEqual(audit.map(({ action, username }) => ({ action, username })), [{ action: 'initialized', username: 'admin' }, { action: 'reset', username: 'admin' }]);
+  assert.equal(await (async () => { const service = createApp(config(dir)); const server = http.createServer(service.app); await new Promise(resolve => server.listen(0, '127.0.0.1', resolve)); const response = await fetch(`http://127.0.0.1:${server.address().port}/admin`, { headers: { Authorization: `Basic ${Buffer.from('admin:recovered-password-123456').toString('base64')}` } }); await new Promise(resolve => server.close(resolve)); service.close(); return response.status; })(), 200);
+});
+test('password origin gate rejects before body parsing and cannot lock out valid credentials', async t => {
+  const f = await fixture(t);
+  const good = (newPassword = 'origin-good-password-123456') => fetch(`${f.base}/admin/password`, { method: 'POST', headers: { Authorization: auth, Origin: origin, 'Sec-Fetch-Site': 'same-origin', 'Content-Type': 'application/json' }, body: JSON.stringify({ newPassword, confirmPassword: newPassword }) });
+  for (let i = 0; i < 10; i++) {
+    const request = http.request(`${f.base}/admin/password`, { method: 'POST', headers: { Authorization: auth, Origin: 'https://evil.example', 'Sec-Fetch-Site': 'cross-site', 'Content-Type': 'application/json', 'Content-Length': '999999' } });
+    const response = once(request, 'response'); request.write('{');
+    const [result] = await response; assert.equal(result.statusCode, 403); result.resume(); request.destroy();
+  }
+  assert.equal((await good()).status, 200);
+  const replacementAuth = `Basic ${Buffer.from('admin:origin-good-password-123456').toString('base64')}`;
+  for (let i = 0; i < 10; i++) assert.equal((await fetch(`${f.base}/admin`, { headers: { Authorization: 'Basic bad' } })).status, 401);
+  assert.equal((await fetch(`${f.base}/admin`, { headers: { Authorization: replacementAuth } })).status, 429);
+  const bodyBeforeParser = await fetch(`${f.base}/admin/password`, { method: 'POST', headers: { Authorization: replacementAuth, Origin: 'https://evil.example', 'Content-Type': 'application/json' }, body: JSON.stringify({ newPassword: 'x'.repeat(5000) }) });
+  assert.equal(bodyBeforeParser.status, 403);
 });
 test('ordinary and encoded admin routes require Basic for GET and HEAD', async t => {
   const f = await fixture(t);
@@ -81,6 +173,7 @@ test('multipart uses busboy built-in header bounds, not a configurable pair limi
 });
 test('upload parser errors leave the child process healthy and able to upload again', async t => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'video-up-parser-errors-'));
+  await initializeCredentials(dir, 'admin', password);
   const moduleUrl = pathToFileURL(path.resolve('src/app.js')).href;
   const source = `import {createApp} from ${JSON.stringify(moduleUrl)};import http from 'node:http';const service=createApp(${JSON.stringify(config(dir))});const server=http.createServer(service.app);server.listen(0,'127.0.0.1',()=>console.log(server.address().port));`;
   const child = spawn(process.execPath, ['--input-type=module', '-e', source], { stdio: ['ignore', 'pipe', 'pipe'] });
@@ -212,7 +305,7 @@ test('aborted and timed out upload cleanup, single upload concurrency', async t 
 });
 test('startup clears known crash leftovers and refuses second instance', async t => {
   const dir=fs.mkdtempSync(path.join(os.tmpdir(),'video-up-recovery-')); t.after(()=>fs.rmSync(dir,{recursive:true,force:true}));
-  const conf=config(dir); const first=createApp(conf); assert.throws(()=>createApp(conf)); first.close();
+  const conf=config(dir); await initializeCredentials(dir, 'admin', password); const first=createApp(conf); assert.throws(()=>createApp(conf)); first.close();
   const id=randomUUID(); const db=new Database(path.join(dir,'videos.sqlite'));
   db.prepare("INSERT INTO videos(id,name,ext,size,created_at,state) VALUES (?,?,'mp4',0,?,'uploading')").run(id,'a.mp4',new Date().toISOString());db.close();
   fs.writeFileSync(path.join(dir,'files',`${id}.mp4`),mp4);fs.writeFileSync(path.join(dir,'staging',`${id}.part`),mp4);
@@ -241,6 +334,7 @@ test('real process death after file publication is recovered on restart', async 
   const dir=fs.mkdtempSync(path.join(os.tmpdir(),'video-up-crash-'));
   t.after(()=>fs.rmSync(dir,{recursive:true,force:true}));
   const conf=config(dir);
+  await initializeCredentials(dir, 'admin', password);
   const moduleUrl=pathToFileURL(path.resolve('src/app.js')).href;
   const source=`import {createApp} from ${JSON.stringify(moduleUrl)};import http from 'node:http';const service=createApp(${JSON.stringify(conf)},{beforePublish(){process.exit(77)}});const server=http.createServer(service.app);server.listen(0,'127.0.0.1',()=>console.log(server.address().port));`;
   const child=spawn(process.execPath,['--input-type=module','-e',source],{stdio:['ignore','pipe','pipe']});
@@ -266,7 +360,7 @@ test('exclusive publication collision preserves preexisting file and missing rea
   assert.deepEqual(fs.readdirSync(path.join(f.dir,'staging')),[]);
   const dir=fs.mkdtempSync(path.join(os.tmpdir(),'video-up-missing-'));
   t.after(()=>fs.rmSync(dir,{recursive:true,force:true}));
-  const conf=config(dir);const service=createApp(conf);service.close();
+  const conf=config(dir);await initializeCredentials(dir, 'admin', password);const service=createApp(conf);service.close();
   const db=new Database(path.join(dir,'videos.sqlite'));
   db.prepare("INSERT INTO videos(id,name,ext,size,created_at,state) VALUES (?,?,'mp4',64,?,'ready')").run(randomUUID(),'lost.mp4',new Date().toISOString());db.close();
   assert.throws(()=>createApp(conf),/Published file missing/);

@@ -1,7 +1,7 @@
 import express from 'express';
 import Busboy from 'busboy';
 import Database from 'better-sqlite3';
-import { randomUUID, timingSafeEqual } from 'node:crypto';
+import { randomUUID, timingSafeEqual, randomBytes, scrypt as scryptCallback } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
@@ -13,6 +13,12 @@ const MAX = 2 ** 31;
 const idPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
 const publicDir = fileURLToPath(new URL('../public/', import.meta.url));
 const adminPage = fileURLToPath(new URL('../views/admin.html', import.meta.url));
+const scrypt = (password, salt, length, options) => new Promise((resolve, reject) => scryptCallback(password, salt, length, options, (error, value) => error ? reject(error) : resolve(value)));
+const PASSWORD_MIN = 15;
+const PASSWORD_MAX = 256;
+const PASSWORD_BODY_MAX = 4096;
+const SCRYPT = { N: 16384, r: 8, p: 1, keylen: 64, maxmem: 64 * 1024 * 1024 };
+const LISTEN_MODES = Object.freeze({ loopback: '127.0.0.1', container: '0.0.0.0' });
 function problem(status, message) { return Object.assign(new Error(message), { status }); }
 function number(value, fallback, min, max) {
   const n = value === undefined ? fallback : Number(value);
@@ -20,19 +26,84 @@ function number(value, fallback, min, max) {
   return n;
 }
 export function readConfig(env) {
-  const username = env.ADMIN_USERNAME;
-  const password = env.ADMIN_PASSWORD;
-  if (!username || username.includes(':') || /[\r\n]/.test(username) || !password || password.length < 16 || username === 'change-me' || password === 'replace-with-a-long-random-password') throw Error('Credentials required');
   const origin = new URL(env.PUBLIC_ORIGIN);
   if (!['https:', 'http:'].includes(origin.protocol) || origin.origin !== env.PUBLIC_ORIGIN || origin.username || origin.password || (origin.protocol !== 'https:' && !['127.0.0.1', 'localhost', '[::1]'].includes(origin.hostname))) throw Error('HTTPS origin required');
   if (!env.DATA_DIR || !path.isAbsolute(env.DATA_DIR)) throw Error('Absolute DATA_DIR required');
+  const listenMode = env.LISTEN_MODE === undefined ? 'loopback' : env.LISTEN_MODE;
+  if (!Object.hasOwn(LISTEN_MODES, listenMode)) throw Error('Invalid listen mode');
   return {
-    username, password, origin: origin.origin, dataDir: path.resolve(env.DATA_DIR),
-    host: env.HOST || '127.0.0.1', port: number(env.PORT, 3000, 1, 65535),
+    origin: origin.origin, dataDir: path.resolve(env.DATA_DIR),
+    // HOST is deliberately ignored. Only a narrow topology enum can opt into container networking.
+    listenHost: LISTEN_MODES[listenMode], listenMode, port: number(env.PORT, 3000, 1, 65535),
     maxBytes: number(env.MAX_UPLOAD_BYTES, MAX, 1, MAX),
     uploadTimeoutMs: number(env.UPLOAD_TIMEOUT_MS, 3600000, 100, 86400000),
     minFreeBytes: number(env.MIN_FREE_BYTES, 268435456, 0, Number.MAX_SAFE_INTEGER)
   };
+}
+function validPassword(value) {
+  return typeof value === 'string' && [...value].length >= PASSWORD_MIN && [...value].length <= PASSWORD_MAX && !/[\x00-\x1f\x7f-\x9f]/u.test(value);
+}
+export async function passwordHash(password) {
+  if (!validPassword(password)) throw Error('Invalid password');
+  const salt = randomBytes(16);
+  const derived = await scrypt(password, salt, SCRYPT.keylen, SCRYPT);
+  return JSON.stringify({ kdf: 'scrypt', version: 1, N: SCRYPT.N, r: SCRYPT.r, p: SCRYPT.p, salt: salt.toString('base64'), derived: derived.toString('base64') });
+}
+export async function verifyPassword(password, encoded) {
+  try {
+    const value = JSON.parse(encoded);
+    if (value.kdf !== 'scrypt' || value.version !== 1 || value.N !== SCRYPT.N || value.r !== SCRYPT.r || value.p !== SCRYPT.p || typeof value.salt !== 'string' || typeof value.derived !== 'string') return false;
+    const expected = Buffer.from(value.derived, 'base64');
+    const actual = await scrypt(password, Buffer.from(value.salt, 'base64'), expected.length, SCRYPT);
+    return expected.length === actual.length && timingSafeEqual(expected, actual);
+  } catch { return false; }
+}
+export async function initializeCredentials(dataDir, username, password) {
+  if (!username || username.includes(':') || /[\r\n]/.test(username) || !validPassword(password)) throw Error('Invalid credentials');
+  const root = path.resolve(dataDir);
+  fs.mkdirSync(root, { recursive: true, mode: 0o700 });
+  if (fs.lstatSync(root).isSymbolicLink()) throw Error('Data directory may not be a symbolic link');
+  for (const dir of ['files', 'staging']) fs.mkdirSync(path.join(root, dir), { recursive: true, mode: 0o700 });
+  const databasePath = path.join(root, 'videos.sqlite');
+  const db = new Database(databasePath);
+  try {
+    db.exec('BEGIN IMMEDIATE');
+    db.exec(`CREATE TABLE IF NOT EXISTS videos (id TEXT PRIMARY KEY, name TEXT NOT NULL, ext TEXT NOT NULL, size INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL, state TEXT NOT NULL CHECK(state IN ('uploading','ready')))`);
+    db.exec(`CREATE TABLE IF NOT EXISTS credentials (id INTEGER PRIMARY KEY CHECK(id=1), username TEXT NOT NULL UNIQUE, password_hash TEXT NOT NULL, password_version INTEGER NOT NULL, changed_at TEXT NOT NULL)`);
+    db.exec(`CREATE TABLE IF NOT EXISTS credential_audit (id INTEGER PRIMARY KEY, action TEXT NOT NULL CHECK(action IN ('initialized','reset')), username TEXT NOT NULL, occurred_at TEXT NOT NULL)`);
+    if (db.prepare('SELECT 1 FROM credentials WHERE id=1').get()) throw Error('Credentials already initialized; use offline recovery after stopping service');
+    const changedAt = new Date().toISOString();
+    db.prepare('INSERT INTO credentials(id,username,password_hash,password_version,changed_at) VALUES (1,?,?,1,?)').run(username, await passwordHash(password), changedAt);
+    db.prepare('INSERT INTO credential_audit(action,username,occurred_at) VALUES (?,?,?)').run('initialized', username, changedAt);
+    db.exec('COMMIT');
+  } catch (error) { try { db.exec('ROLLBACK'); } catch {} throw error; } finally { db.close(); }
+}
+export async function resetCredentials(dataDir, password) {
+  if (!validPassword(password)) throw Error('Invalid password');
+  const root = path.resolve(dataDir);
+  if (!fs.existsSync(root) || fs.lstatSync(root).isSymbolicLink()) throw Error('Safe initialized data directory required');
+  const databasePath = path.join(root, 'videos.sqlite');
+  if (!fs.existsSync(databasePath) || fs.lstatSync(databasePath).isSymbolicLink()) throw Error('Credentials are not initialized; use initialize instead');
+  const newHash = await passwordHash(password);
+  const db = new Database(databasePath);
+  try {
+    db.exec('BEGIN IMMEDIATE');
+    db.exec(`CREATE TABLE IF NOT EXISTS credential_audit (id INTEGER PRIMARY KEY, action TEXT NOT NULL CHECK(action IN ('initialized','reset')), username TEXT NOT NULL, occurred_at TEXT NOT NULL)`);
+    const current = db.prepare('SELECT username,password_version FROM credentials WHERE id=1').get();
+    if (!current) throw Error('Credentials are not initialized; use initialize instead');
+    const changedAt = new Date().toISOString();
+    db.prepare('UPDATE credentials SET password_hash=?,password_version=?,changed_at=? WHERE id=1').run(newHash, current.password_version + 1, changedAt);
+    db.prepare('INSERT INTO credential_audit(action,username,occurred_at) VALUES (?,?,?)').run('reset', current.username, changedAt);
+    db.exec('COMMIT');
+  } catch (error) { try { db.exec('ROLLBACK'); } catch {} throw error; } finally { db.close(); }
+}
+function basicCredentials(req) {
+  const raw = req.get('authorization') || '';
+  if (!/^Basic [A-Za-z0-9+/]+=*$/i.test(raw)) return null;
+  const decoded = Buffer.from(raw.slice(6), 'base64').toString('utf8');
+  const separator = decoded.indexOf(':');
+  if (separator < 1 || decoded.indexOf(':', separator + 1) !== -1) return null;
+  return { username: decoded.slice(0, separator), password: decoded.slice(separator + 1) };
 }
 export function createApp(config, hooks = {}) {
   const root = config.dataDir;
@@ -74,6 +145,14 @@ export function createApp(config, hooks = {}) {
       id TEXT PRIMARY KEY, name TEXT NOT NULL, ext TEXT NOT NULL,
       size INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL,
       state TEXT NOT NULL CHECK(state IN ('uploading','ready')))`);
+    db.exec(`CREATE TABLE IF NOT EXISTS credentials (
+      id INTEGER PRIMARY KEY CHECK(id=1), username TEXT NOT NULL UNIQUE,
+      password_hash TEXT NOT NULL, password_version INTEGER NOT NULL,
+      changed_at TEXT NOT NULL)`);
+    db.exec(`CREATE TABLE IF NOT EXISTS credential_audit (
+      id INTEGER PRIMARY KEY, action TEXT NOT NULL CHECK(action IN ('initialized','reset')),
+      username TEXT NOT NULL, occurred_at TEXT NOT NULL)`);
+    if (!db.prepare('SELECT 1 FROM credentials WHERE id=1').get()) throw Error('Credentials are not initialized; run the offline TTY credential tool before starting service');
     for (const row of db.prepare('SELECT * FROM videos').all()) {
       if (!idPattern.test(row.id) || !['mp4', 'webm'].includes(row.ext)) throw Error('Invalid stored metadata');
       const filename = path.join(root, 'files', `${row.id}.${row.ext}`);
@@ -98,24 +177,41 @@ export function createApp(config, hooks = {}) {
     res.set({ 'X-Content-Type-Options': 'nosniff', 'Referrer-Policy': 'no-referrer', 'Content-Security-Policy': "default-src 'self'; script-src 'self'; style-src 'self'; media-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'" });
     next();
   });
-  function auth(req, res, next) {
+  function failedAuth(req, res, message = 'Administrator authentication required') {
     res.set('Cache-Control', 'no-store');
     const now = Date.now();
     failures = failures.filter(t => now - t < 60000);
-    if (failures.length >= 10) return res.set({ 'Retry-After': '60', Connection: 'close' }).status(429).json({ error: 'Too many authentication failures; retry later' });
-    const raw = req.get('authorization') || '';
-    const expected = Buffer.from(`${config.username}:${config.password}`);
-    const supplied = /^Basic [A-Za-z0-9+/]+=*$/i.test(raw) ? Buffer.from(raw.slice(6), 'base64') : Buffer.alloc(0);
-    if (supplied.length !== expected.length || !timingSafeEqual(supplied, expected)) {
-      failures.push(now);
-      return res.set({ 'WWW-Authenticate': 'Basic realm="video-up admin", charset="UTF-8"', Connection: 'close' }).status(401).json({ error: 'Administrator authentication required' });
-    }
-    next();
+    failures.push(now);
+    if (failures.length > 10) return res.set({ 'Retry-After': '60', Connection: 'close' }).status(429).json({ error: 'Too many authentication failures; retry later' });
+    res.set('WWW-Authenticate', 'Basic realm="video-up admin", charset="UTF-8"');
+    return res.set('Connection', 'close').status(401).json({ error: message });
+  }
+  async function authenticate(req, res) {
+    res.set('Cache-Control', 'no-store');
+    const now = Date.now();
+    failures = failures.filter(t => now - t < 60000);
+    if (failures.length >= 10) { res.set({ 'Retry-After': '60', Connection: 'close' }).status(429).json({ error: 'Too many authentication failures; retry later' }); return null; }
+    const supplied = basicCredentials(req);
+    const credential = db.prepare('SELECT username,password_hash,password_version FROM credentials WHERE id=1').get();
+    if (!credential || !supplied || supplied.username !== credential.username || !(await verifyPassword(supplied.password, credential.password_hash))) { failedAuth(req, res); return null; }
+    return { supplied, credential };
+  }
+  function auth(req, res, next) {
+    authenticate(req, res).then(result => { if (result) next(); }).catch(next);
   }
   const list = db.prepare("SELECT id,name,ext,size,created_at FROM videos WHERE state='ready' ORDER BY created_at DESC,id DESC");
   const find = db.prepare("SELECT * FROM videos WHERE id=? AND state='ready'");
   app.get('/api/videos', (req, res) => res.set('Cache-Control', 'no-store').json(list.all()));
+  // Liveness is process-only; readiness verifies initialized SQLite metadata is readable.
   app.get('/healthz', (req, res) => res.json({ status: 'ok' }));
+  app.get('/readyz', (req, res) => {
+    try {
+      if (!db.prepare('SELECT password_version FROM credentials WHERE id=1').get()) throw Error('Credential metadata unavailable');
+      res.json({ status: 'ready' });
+    } catch {
+      res.status(503).json({ error: 'Storage unavailable' });
+    }
+  });
   // Express decodes route parameters, including encoded letters and dots, before this check.
   // Keep the page outside the static tree so no static URL can expose it.
   app.get('/:page', (req, res, next) => {
@@ -140,6 +236,31 @@ export function createApp(config, hooks = {}) {
   app.get('/media/:id', media(false));
   app.get('/download/:id', media(true));
 
+  function passwordOriginGate(req, res, next) {
+    // This is intentionally before every body parser: hostile cross-origin bodies are never consumed.
+    if (req.get('origin') !== config.origin || req.get('sec-fetch-site') !== 'same-origin') return res.set({ 'Cache-Control': 'no-store', Connection: 'close' }).status(403).json({ error: 'Matching Origin and same-origin request required' });
+    next();
+  }
+  app.post('/admin/password', passwordOriginGate, express.json({ limit: PASSWORD_BODY_MAX, strict: true }), async (req, res, next) => {
+    try {
+      const authenticated = await authenticate(req, res);
+      if (!authenticated) return;
+      const { newPassword, confirmPassword } = req.body || {};
+      if (!validPassword(newPassword) || newPassword !== confirmPassword) return res.status(400).json({ error: 'Password does not meet requirements or confirmation does not match' });
+      // Derive outside the write transaction; compare-and-swap makes concurrent changes deterministic.
+      const newHash = await passwordHash(newPassword);
+      db.exec('BEGIN IMMEDIATE');
+      try {
+        const current = db.prepare('SELECT password_hash,password_version FROM credentials WHERE id=1').get();
+        if (!current || current.password_version !== authenticated.credential.password_version || current.password_hash !== authenticated.credential.password_hash) throw problem(409, 'Password was changed by another request; authenticate again');
+        const update = db.prepare('UPDATE credentials SET password_hash=?,password_version=password_version+1,changed_at=? WHERE id=1 AND password_version=?').run(newHash, new Date().toISOString(), current.password_version);
+        if (update.changes !== 1) throw problem(409, 'Password was changed by another request; authenticate again');
+        db.exec('COMMIT');
+      } catch (error) { try { db.exec('ROLLBACK'); } catch {} throw error; }
+      // A server cannot clear a browser Basic cache. This challenge makes the old header fail immediately.
+      res.set({ 'Cache-Control': 'no-store', 'WWW-Authenticate': 'Basic realm="video-up admin", charset="UTF-8"' }).status(200).json({ changed: true, reauthenticate: true });
+    } catch (error) { next(error); }
+  });
   app.post('/api/videos', auth, async (req, res, next) => {
     if (req.get('origin') !== config.origin) return res.set('Connection', 'close').status(403).json({ error: 'Matching Origin header required' });
     if (active) return res.set({ 'Retry-After': '5', Connection: 'close' }).status(409).json({ error: 'Another upload is in progress' });

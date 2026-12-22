@@ -1,5 +1,27 @@
 # 本地验证记录
 
+## 2026-12-22 isolated readiness and init-data follow-up
+
+`node --check src/app.js` and `node --test --test-concurrency=1 test/app.test.js` are the
+application checks for this follow-up. The readiness regression uses an independent SQLite
+connection to rename the required `credentials` table, observes `/readyz` return generic 503
+while `/healthz` remains 200, restores the exact table, and observes `/readyz` return 200.
+
+The requested named-volume capability-profile acceptance commands are:
+```sh
+docker compose -f compose.acceptance.yaml --profile init run --rm init-data
+docker compose -f compose.acceptance.yaml --profile init run --rm init-data
+```
+They must both exit 0 with `cap_drop: [ALL]`, `cap_add: [CHOWN]`, and no `DAC_OVERRIDE`.
+On this Windows worker, `docker --version` failed with `docker : The term 'docker' is not recognized`,
+so the two actual container runs and `docker compose ... config` could not be performed; this is
+recorded as unavailable, not passed. No Docker, Nginx, WSL, or system tooling was installed.
+
+`npm ci` was attempted without adding OS tooling and failed while rebuilding `better-sqlite3`:
+`node-gyp` found Python 3.14.6 but could not find a Visual Studio installation with the Desktop
+development with C++ workload. Consequently `npm test` could not run in this worker; that is not
+recorded as a passing check.
+
 日期：2026-12-21。版本：package.json `0.1.2`，本次基线为 `0.1.1` 提交 `1c6b5e2`（首次实现 `9e45ee8`）；当前修复提交可用 `git rev-parse HEAD` 获取准确标识。工作区 `D:\MyProjects\video-up`。本机 Windows / Node v24.16.0 / npm 11.13.0 / Git 2.54.0.windows.1。
 
 ## 0.1.2 上传错误生命周期修复

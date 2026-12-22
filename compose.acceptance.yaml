@@ -1,0 +1,36 @@
+services:
+  init-data:
+    image: video-up:local-acceptance
+    build: .
+    user: "0:0"
+    volumes:
+      - video-up-data:/var/lib/video-up-volume
+    read_only: true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,size=16m
+    cap_drop: [ALL]
+    cap_add: [CHOWN]
+    security_opt:
+      - no-new-privileges:true
+    entrypoint: ["/bin/sh", "-ec", "mkdir -p /var/lib/video-up-volume/data && chown 0:0 /var/lib/video-up-volume/data && chmod 0700 /var/lib/video-up-volume/data && chown 10001:10001 /var/lib/video-up-volume/data"]
+    profiles: ["init"]
+  video-up:
+    build: .
+    image: video-up:local-acceptance
+    ports:
+      - "127.0.0.1:3000:3000"
+    environment:
+      PUBLIC_ORIGIN: https://videos.example.test
+      DATA_DIR: /var/lib/video-up-volume/data
+      LISTEN_MODE: container
+    volumes:
+      - video-up-data:/var/lib/video-up-volume
+    read_only: true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,size=64m
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
+    restart: "no"
+volumes:
+  video-up-data:
