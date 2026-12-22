@@ -9,7 +9,8 @@ Group=video-up
 WorkingDirectory=/opt/video-up/current
 Environment=NODE_ENV=production
 EnvironmentFile=/etc/video-up.env
-ExecStart=/usr/bin/node src/server.js
+# The native entrypoint hard-codes loopback after this file is imported.
+ExecStart=/usr/bin/node src/server-native.js
 Restart=on-failure
 RestartSec=5
 KillSignal=SIGTERM

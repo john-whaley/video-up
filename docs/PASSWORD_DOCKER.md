@@ -36,8 +36,9 @@ sets mode 0700 while root owns it, then returns it to UID/GID 10001. The main ap
 process liveness only; Docker healthcheck calls `/readyz`, which performs a SQLite read and
 returns 503 when storage is unavailable, without a secret.
 
-The native/systemd default is fixed `LISTEN_MODE=loopback`, binding `127.0.0.1`; the
-obsolete `HOST` input is ignored. Only the reviewed image and Compose application set the
+The native/systemd path is technically forced to `LISTEN_MODE=loopback`, binding `127.0.0.1`:
+the unit uses `server-native.js`, which overrides topology after importing its environment file.
+Only the reviewed image and Compose application set the
 narrow `LISTEN_MODE=container` enum, which binds `0.0.0.0` for container-network access.
 That exception does not provide TLS: Compose must retain `127.0.0.1:3000:3000` and Nginx
 must remain the HTTPS/HSTS entrypoint. Never use a public `ports` mapping or `docker run -p

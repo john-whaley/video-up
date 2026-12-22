@@ -10,6 +10,7 @@ import { randomUUID } from 'node:crypto';
 import { spawn } from 'node:child_process';
 import { pathToFileURL } from 'node:url';
 import { createApp, readConfig, initializeCredentials, resetCredentials } from '../src/app.js';
+import { nativeEnvironment } from '../src/server-native.js';
 
 const password = 'test-only-password-123456';
 const origin = 'http://127.0.0.1';
@@ -59,6 +60,15 @@ test('container exposure is loopback-only and cannot reintroduce HOST override',
   assert.ok(!/\bHOST=/.test(dockerfile)); assert.ok(!/\bHOST=/.test(compose)); assert.ok(!/^HOST=/m.test(envExample));
   assert.match(dockerfile, /LISTEN_MODE=container/); assert.match(compose, /LISTEN_MODE: container/);
   assert.match(compose, /127\.0\.0\.1:3000:3000/); assert.ok(!compose.includes('0.0.0.0:3000:3000'));
+});
+test('systemd forces loopback after importing its environment file', () => {
+  const unit = fs.readFileSync('deploy/video-up.service', 'utf8');
+  const imported = 'LISTEN_MODE=container\nHOST=0.0.0.0\n';
+  assert.match(imported, /LISTEN_MODE=container/); assert.match(imported, /HOST=0\.0\.0\.0/);
+  assert.match(unit, /EnvironmentFile=\/etc\/video-up\.env/);
+  assert.match(unit, /ExecStart=\/usr\/bin\/node src\/server-native\.js/);
+  assert.equal(config(path.resolve('test-data'), nativeEnvironment({ LISTEN_MODE: 'container', HOST: '0.0.0.0' })).listenHost, '127.0.0.1');
+  assert.equal(config(path.resolve('test-data'), { LISTEN_MODE: 'container' }).listenHost, '0.0.0.0');
 });
 test('liveness and readiness distinguish SQLite storage availability', async t => {
   const f = await fixture(t);
