@@ -11,6 +11,19 @@ password change, offline recovery, Docker acceptance, backup, restore, upgrade, 
 [`docs/PASSWORD_DOCKER.md`](docs/PASSWORD_DOCKER.md). Do not add `ADMIN_USERNAME` or
 `ADMIN_PASSWORD` back to `.env` or Compose.
 
+## Listener topology
+
+Native and systemd starts default to `LISTEN_MODE=loopback`, which binds only
+`127.0.0.1`; `HOST` is ignored and cannot alter the listener. The reviewed container
+image explicitly uses the only other accepted value, `LISTEN_MODE=container`, binding
+`0.0.0.0` only so a container-network proxy can reach it. This mode is not TLS protection:
+the acceptance Compose contract publishes the application only as `127.0.0.1:3000:3000`
+and Nginx supplies the HTTPS/HSTS public entrypoint. Do not publish `3000` publicly or use
+`docker run -p 3000:3000`; a deployment operator can override image environment or port
+mapping, so those commands bypass this deployment contract. Verify with
+`docker compose -f compose.acceptance.yaml config`, `docker port <container>`, and
+`ss -ltnp` that only loopback owns host port 3000 and that Nginx is the public listener.
+
 简单的单管理员视频站：公开视频列表、浏览器播放和拖动、原文件下载；管理员通过 HTTP Basic 上传并查看进度。视频流式写入和读取，元数据保存在 SQLite。无转码、多用户、评论、前端构建链或外部数据库服务。
 
 ## 本地运行
@@ -53,7 +66,7 @@ Windows PowerShell 使用 `Copy-Item .env.example .env`。本地测试设置 `DA
 
 |变量|默认/要求|
 |---|---|
-|HOST|127.0.0.1；生产保持本地监听|
+|LISTEN_MODE|默认 `loopback` 固定绑定 `127.0.0.1`；仅审核过的容器使用 `container`，固定绑定容器内 `0.0.0.0`；不支持任意 HOST 地址|
 |PORT|3000|
 |DATA_DIR|必须提供绝对路径，VPS `/var/lib/video-up`|
 |PUBLIC_ORIGIN|必须提供，如 `https://videos.example.com`；无尾部 `/`，必须与浏览器 Origin 一致|

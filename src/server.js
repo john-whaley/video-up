@@ -9,7 +9,7 @@ export function start(env = process.env) {
   server.requestTimeout = config.uploadTimeoutMs + 10000;
   server.headersTimeout = 30000;
   server.keepAliveTimeout = 5000;
-  server.listen(config.port, config.host, () => console.log(`video-up listening on ${config.host}:${config.port}`));
+  server.listen(config.port, config.listenHost, () => console.log(`video-up listening on ${config.listenHost}:${config.port}`));
   server.on('error', () => { console.error('Server startup failed'); service.close(); process.exitCode = 1; });
   let stopping = false;
   function stop() {

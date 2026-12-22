@@ -18,6 +18,7 @@ const PASSWORD_MIN = 15;
 const PASSWORD_MAX = 256;
 const PASSWORD_BODY_MAX = 4096;
 const SCRYPT = { N: 16384, r: 8, p: 1, keylen: 64, maxmem: 64 * 1024 * 1024 };
+const LISTEN_MODES = Object.freeze({ loopback: '127.0.0.1', container: '0.0.0.0' });
 function problem(status, message) { return Object.assign(new Error(message), { status }); }
 function number(value, fallback, min, max) {
   const n = value === undefined ? fallback : Number(value);
@@ -28,9 +29,12 @@ export function readConfig(env) {
   const origin = new URL(env.PUBLIC_ORIGIN);
   if (!['https:', 'http:'].includes(origin.protocol) || origin.origin !== env.PUBLIC_ORIGIN || origin.username || origin.password || (origin.protocol !== 'https:' && !['127.0.0.1', 'localhost', '[::1]'].includes(origin.hostname))) throw Error('HTTPS origin required');
   if (!env.DATA_DIR || !path.isAbsolute(env.DATA_DIR)) throw Error('Absolute DATA_DIR required');
+  const listenMode = env.LISTEN_MODE === undefined ? 'loopback' : env.LISTEN_MODE;
+  if (!Object.hasOwn(LISTEN_MODES, listenMode)) throw Error('Invalid listen mode');
   return {
     origin: origin.origin, dataDir: path.resolve(env.DATA_DIR),
-    host: env.HOST || '127.0.0.1', port: number(env.PORT, 3000, 1, 65535),
+    // HOST is deliberately ignored. Only a narrow topology enum can opt into container networking.
+    listenHost: LISTEN_MODES[listenMode], listenMode, port: number(env.PORT, 3000, 1, 65535),
     maxBytes: number(env.MAX_UPLOAD_BYTES, MAX, 1, MAX),
     uploadTimeoutMs: number(env.UPLOAD_TIMEOUT_MS, 3600000, 100, 86400000),
     minFreeBytes: number(env.MIN_FREE_BYTES, 268435456, 0, Number.MAX_SAFE_INTEGER)

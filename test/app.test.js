@@ -46,6 +46,19 @@ test('configuration fails closed and bounds are exact', () => {
   assert.throws(() => config(dir, { PUBLIC_ORIGIN: 'http://example.com' }));
   assert.throws(() => config(dir, { MAX_UPLOAD_BYTES: '2147483649' }));
   assert.equal(config(dir, { MAX_UPLOAD_BYTES: '2147483648' }).maxBytes, 2147483648);
+  assert.equal(config(dir).listenHost, '127.0.0.1');
+  assert.equal(config(dir, { LISTEN_MODE: 'loopback' }).listenHost, '127.0.0.1');
+  assert.equal(config(dir, { LISTEN_MODE: 'container' }).listenHost, '0.0.0.0');
+  for (const LISTEN_MODE of ['0.0.0.0', '::', '198.51.100.7', '2001:db8::7']) assert.throws(() => config(dir, { LISTEN_MODE }), /Invalid listen mode/);
+  for (const HOST of ['0.0.0.0', '::', '198.51.100.7', '2001:db8::7']) assert.equal(config(dir, { HOST }).listenHost, '127.0.0.1');
+});
+test('container exposure is loopback-only and cannot reintroduce HOST override', () => {
+  const dockerfile = fs.readFileSync('Dockerfile', 'utf8');
+  const compose = fs.readFileSync('compose.acceptance.yaml', 'utf8');
+  const envExample = fs.readFileSync('.env.example', 'utf8');
+  assert.ok(!/\bHOST=/.test(dockerfile)); assert.ok(!/\bHOST=/.test(compose)); assert.ok(!/^HOST=/m.test(envExample));
+  assert.match(dockerfile, /LISTEN_MODE=container/); assert.match(compose, /LISTEN_MODE: container/);
+  assert.match(compose, /127\.0\.0\.1:3000:3000/); assert.ok(!compose.includes('0.0.0.0:3000:3000'));
 });
 test('liveness and readiness distinguish SQLite storage availability', async t => {
   const f = await fixture(t);
