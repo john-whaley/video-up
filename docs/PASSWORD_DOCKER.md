@@ -20,8 +20,9 @@ parallel request gets 409. Old Basic credentials fail immediately with a new 401
 Browsers do not expose a reliable remote way to clear their Basic credential cache; admin
 HTML has `Cache-Control: no-store` and users must authenticate again with the new password.
 
-For local non-production acceptance, create or safely repeat volume ownership setup with
-`docker compose -f compose.acceptance.yaml --profile init run --rm init-data`, then initialize
+For local non-production acceptance, create or safely repeat volume ownership setup by running
+`docker compose -f compose.acceptance.yaml --profile init run --rm init-data` twice against the
+same named `video-up-data` volume, then initialize
 credentials from an attached TTY in a stopped container or an equivalent offline host mount,
 then run `docker compose -f compose.acceptance.yaml config`. The init service is the only
 short-lived root process, has only `CHOWN`, and only creates/chowns/chmods the fixed

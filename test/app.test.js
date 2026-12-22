@@ -51,10 +51,15 @@ test('liveness and readiness distinguish SQLite storage availability', async t =
   const f = await fixture(t);
   assert.equal((await fetch(`${f.base}/healthz`)).status, 200);
   assert.equal((await fetch(`${f.base}/readyz`)).status, 200);
-  const failing = await fixture(t, undefined, { readinessQuery() { throw Error('SQLite read failed'); } });
-  assert.equal((await fetch(`${failing.base}/healthz`)).status, 200);
-  const unavailable = await fetch(`${failing.base}/readyz`);
-  assert.equal(unavailable.status, 503); assert.deepEqual(await unavailable.json(), { error: 'Storage unavailable' });
+  const storage = new Database(path.join(f.dir, 'videos.sqlite'));
+  try {
+    storage.exec('ALTER TABLE credentials RENAME TO unavailable_credentials');
+    assert.equal((await fetch(`${f.base}/healthz`)).status, 200);
+    const unavailable = await fetch(`${f.base}/readyz`);
+    assert.equal(unavailable.status, 503); assert.deepEqual(await unavailable.json(), { error: 'Storage unavailable' });
+    storage.exec('ALTER TABLE unavailable_credentials RENAME TO credentials');
+  } finally { storage.close(); }
+  assert.equal((await fetch(`${f.base}/readyz`)).status, 200);
 });
 test('acceptance Compose keeps readiness and repeatable least-privilege volume initialization', () => {
   const compose = fs.readFileSync('compose.acceptance.yaml', 'utf8');

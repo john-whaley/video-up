@@ -198,12 +198,11 @@ export function createApp(config, hooks = {}) {
   const list = db.prepare("SELECT id,name,ext,size,created_at FROM videos WHERE state='ready' ORDER BY created_at DESC,id DESC");
   const find = db.prepare("SELECT * FROM videos WHERE id=? AND state='ready'");
   app.get('/api/videos', (req, res) => res.set('Cache-Control', 'no-store').json(list.all()));
-  // Liveness is process-only; readiness verifies the SQLite handle can execute a read.
+  // Liveness is process-only; readiness verifies initialized SQLite metadata is readable.
   app.get('/healthz', (req, res) => res.json({ status: 'ok' }));
   app.get('/readyz', (req, res) => {
     try {
-      hooks.readinessQuery?.();
-      db.prepare('SELECT 1').get();
+      if (!db.prepare('SELECT password_version FROM credentials WHERE id=1').get()) throw Error('Credential metadata unavailable');
       res.json({ status: 'ready' });
     } catch {
       res.status(503).json({ error: 'Storage unavailable' });
