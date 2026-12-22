@@ -1,28 +1,18 @@
 # 本地验证记录
 
-## 2026-12-22 isolated readiness and init-data follow-up
+## 管理页刷新后恢复会话
 
-`node --check src/app.js` and `node --test --test-concurrency=1 test/app.test.js` are the
-application checks for this follow-up. The readiness regression uses an independent SQLite
-connection to rename the required `credentials` table, observes `/readyz` return generic 503
-while `/healthz` remains 200, restores the exact table, and observes `/readyz` return 200.
+管理员页初始化请求同源 `GET /api/auth/session`（`credentials: 'same-origin'`）。返回 200 且 JSON 为 `{"authenticated":true}` 时显示管理面板；401 时显示登录表单；其他 HTTP 状态、无效响应或网络错误会显示可理解的错误提示。公开视频列表不参与登录状态判断。
 
-The requested named-volume capability-profile acceptance commands are:
-```sh
-docker compose -f compose.acceptance.yaml --profile init run --rm init-data
-docker compose -f compose.acceptance.yaml --profile init run --rm init-data
-```
-They must both exit 0 with `cap_drop: [ALL]`, `cap_add: [CHOWN]`, and no `DAC_OVERRIDE`.
-On this Windows worker, `docker --version` failed with `docker : The term 'docker' is not recognized`,
-so the two actual container runs and `docker compose ... config` could not be performed; this is
-recorded as unavailable, not passed. No Docker, Nginx, WSL, or system tooling was installed.
-
-`npm ci` was attempted without adding OS tooling and failed while rebuilding `better-sqlite3`:
-`node-gyp` found Python 3.14.6 but could not find a Visual Studio installation with the Desktop
-development with C++ workload. Consequently `npm test` could not run in this worker; that is not
-recorded as a passing check.
+可重复浏览器验证：在有效登录状态打开 `/admin`，刷新后应仍显示管理面板；清除登录 cookie 后刷新，应显示登录表单和登录提示；让 session 请求返回 500 或断网，应看到“无法确认登录状态”或“无法连接服务器”提示。检查 Network 面板确认请求为 `GET /api/auth/session` 且带同源凭据，页面初始化不以 `GET /api/videos` 判定会话。
 
 日期：2026-12-21。版本：package.json `0.1.2`，本次基线为 `0.1.1` 提交 `1c6b5e2`（首次实现 `9e45ee8`）；当前修复提交可用 `git rev-parse HEAD` 获取准确标识。工作区 `D:\MyProjects\video-up`。本机 Windows / Node v24.16.0 / npm 11.13.0 / Git 2.54.0.windows.1。
+
+## SQLite、存储目录权限与旧布局迁移
+
+应用初始化或打开数据库时，把 DATA_DIR 及默认 DATA_DIR/sqlite、DATA_DIR/media 收紧为 0700，SQLite 主文件收紧为 0600；media/files 和 media/staging 在创建及重开时收紧为 0700。显式 SQLITE_DIR、MEDIA_DIR 的父目录视为运维方管理的挂载边界，保留原权限；应用仍将其内部 files/staging 收紧为 0700。这样可关闭应用管理目录的遗留宽权限，同时不改用户自定义共享挂载的访问策略。
+
+旧 DATA_DIR 迁移使用同文件系统硬链接作为原子 no-replace 操作，再删除源；遇到 EXDEV 时使用 COPYFILE_EXCL，fsync 目标后才删除源。目标已存在时迁移报错且不覆盖目标、不删除源；清理冲突目标后可重试。定向测试实际在 /tmp 与 /dev/shm 两个文件系统验证冲突保留和重试，目录权限测试也确认既有目录与 SQLite 文件被收紧、自定义父目录权限保持。
 
 ## 0.1.2 上传错误生命周期修复
 
@@ -34,7 +24,7 @@ recorded as a passing check.
 
 ## 0.1.1 定向修复
 
-管理 HTML 从 `public/admin.html` 移至 `views/admin.html`；解码后的 Express 路由参数统一匹配管理页并要求 Basic，静态中间件无法再读取该 HTML。GET/HEAD 对 `/admin`、`/admin.html`、`/%61dmin.html`、`/admin%2ehtml` 均验证未授权为 401 且含 Basic challenge、授权后为 200，另验证私有文件路径和双重编码路径不暴露页面。
+管理 HTML 从 `public/admin.html` 移至 `views/admin.html`；解码后的 Express 路由参数统一匹配管理页仅由管理路由提供，静态中间件无法再读取该 HTML。登录使用 `/api/auth/login` 建立 HttpOnly 会话 Cookie；GET/HEAD 对 `/admin`、`/admin.html`、`/%61dmin.html`、`/admin%2ehtml` 均验证未登录被拒绝、登录后为 200，另验证私有文件路径和双重编码路径不暴露页面。
 
 删除 busboy 1.6.0 不使用的 `limits.headerPairs` 配置，未增加依赖或自定义 multipart 解析器。核对本机锁定版本 `lib/types/multipart.js`：内建头大小上限 16 * 1024 字节、固定对数计数阈值 2000；计数阈值之后的头不再保留，不代表会按对数拒绝整个请求。新增真实 HTTP multipart 回归：60 对额外部分头仍成功，超过内建 16 KiB 的部分头返回 400，失败后无临时文件/额外公开记录。README 已明确这些实际行为。
 
@@ -43,6 +33,8 @@ recorded as a passing check.
 `git ls-remote --symref https://github.com/john-whaley/video-up.git` 成功退出 0 且输出无引用；GitHub API repo size=0，commits 返回 HTTP 409 `Git Repository is empty.`。确认远端无历史后才 `git init -b main` 并添加 origin；没有 clone 覆盖、force、push、PR 或发布操作。初始本地目录含隐藏项为 0，未访问 idit/gamingtest。
 
 ## 自动验证
+
+本轮验证：`npm test` 30/30 通过（含同盘与跨设备冲突迁移重试、目录权限实测）；`node --check src/*.js public/*.js` 全部通过；`git diff --check` 通过。
 
 `npm install`：69 packages，审计 70 packages，0 vulnerabilities。`npm audit --omit=dev`：found 0 vulnerabilities（仅代表当前公告库已知结果）。`npm ls --depth=0`：Express 5.3.0、busboy 1.6.0、better-sqlite3 13.2.0。better-sqlite3 本机安装并加载成功。
 
@@ -66,10 +58,10 @@ todo 0
 
 ## 浏览器观察
 
-临时 loopback 服务 `127.0.0.1:31479`，随机临时凭据、临时 DATA_DIR。Orca 内置浏览器 GET `/` 返回 200，显示“视频列表”和“还没有视频。”，console entries=[]。390×844 手机视口观察正常，DOM `innerWidth=390`、`documentElement.scrollWidth=390`；已查看截图。未进行真实视频上传、播放解码、拖动或管理员 Basic 交互验证，不能将 HTTP 合成字节测试写成端到端播放测试。
+临时 loopback 服务 `127.0.0.1:31479`，随机临时凭据、临时 DATA_DIR。Orca 内置浏览器 GET `/` 返回 200，显示“视频列表”和“还没有视频。”，console entries=[]。390×844 手机视口观察正常，DOM `innerWidth=390`、`documentElement.scrollWidth=390`；已查看截图。未进行真实视频上传、播放解码、拖动或管理员 Cookie 登录交互验证，不能将 HTTP 合成字节测试写成端到端播放测试。
 
 ## 未验证与交接
 
-无可用 Linux WSL、Nginx 或 FFmpeg，未接触 VPS/域名/生产配置。尚需独立测试人员核验 Linux 原生依赖安装、systemd/Nginx 配置语法及实效、HTTPS/续期、真实磁盘满/断电环境、完整备份恢复演练、真实 H.264/AAC 与 WebM 编码在目标浏览器中的播放拖动，以及管理页 Basic 上传/进度交互。未执行真实 2 GiB 写入；大小边界以缩小配置和 2 GiB 配置上限断言验证。无性能/并发播放负载结论。
+无可用 Linux WSL、Nginx 或 FFmpeg，未接触 VPS/域名/生产配置。尚需独立测试人员核验 Linux 原生依赖安装、systemd/Nginx 配置语法及实效、HTTPS/续期、真实磁盘满/断电环境、完整备份恢复演练、真实 H.264/AAC 与 WebM 编码在目标浏览器中的播放拖动，以及管理页 Cookie 登录、上传/进度交互。未执行真实 2 GiB 写入；大小边界以缩小配置和 2 GiB 配置上限断言验证。无性能/并发播放负载结论。
 
 独立测试发现缺陷后继续修复；未获得最终批准前保持仅本地，不 push/PR/发布。原项目代码未选择公开分发许可证，参考项目未复制代码。

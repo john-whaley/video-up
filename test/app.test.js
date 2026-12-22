@@ -14,32 +14,34 @@ import { nativeEnvironment } from '../src/server-native.js';
 
 const password = 'test-only-password-123456';
 const origin = 'http://127.0.0.1';
-const auth = `Basic ${Buffer.from(`admin:${password}`).toString('base64')}`;
 const mp4 = Buffer.concat([Buffer.from([0,0,0,24]), Buffer.from('ftypisom'), Buffer.alloc(52, 7)]);
 function config(dir, options = {}) { return readConfig({ ADMIN_USERNAME: 'admin', ADMIN_PASSWORD: password, DATA_DIR: dir, PUBLIC_ORIGIN: origin, MIN_FREE_BYTES: '0', MAX_UPLOAD_BYTES: '1024', ...options }); }
 async function fixture(t, options, hooks) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'video-up-test-'));
   const conf = config(dir, options);
   await initializeCredentials(dir, 'admin', password);
-  let service = createApp(conf, hooks);
+  const mediaHooks = { async processMedia() { throw Error('synthetic media fixture'); }, ...hooks };
+  let service = createApp(conf, mediaHooks);
   let server = http.createServer(service.app);
   await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
   let base = `http://127.0.0.1:${server.address().port}`;
+  const login = await fetch(`${base}/api/auth/login`, { method: 'POST', headers: { Origin: origin, 'Sec-Fetch-Site': 'same-origin', 'Content-Type': 'application/json' }, body: JSON.stringify({ password }) });
+  const cookie = login.headers.get('set-cookie').split(';')[0];
   async function stop() { await new Promise(resolve => server.close(resolve)); service.close(); }
   t.after(async () => { await stop(); fs.rmSync(dir, { recursive: true, force: true }); });
-  return { dir, conf, get base() { return base; }, async restart() {
-    await stop(); service = createApp(conf, hooks); server = http.createServer(service.app);
+  return { dir, conf, cookie, get base() { return base; }, async restart() {
+    await stop(); service = createApp(conf, mediaHooks); server = http.createServer(service.app);
     await new Promise(resolve => server.listen(0, '127.0.0.1', resolve)); base = `http://127.0.0.1:${server.address().port}`;
   } };
 }
 function form(data = mp4, name = 'sample.mp4', type = 'video/mp4') {
-  const body = new FormData(); body.append('video', new Blob([data], { type }), name); return body;
+  const body = new FormData(); body.append('file', new Blob([data], { type }), name); return body;
 }
-function upload(f, body = form(), headers = {}) { return fetch(`${f.base}/api/videos`, { method: 'POST', headers: { Authorization: auth, Origin: origin, ...headers }, body }); }
+function upload(f, body = form(), headers = {}) { return fetch(`${f.base}/api/videos`, { method: 'POST', headers: { Cookie: f.cookie, Origin: origin, ...headers }, body }); }
 function clean(f) {
-  assert.deepEqual(fs.readdirSync(path.join(f.dir, 'staging')), []);
-  assert.deepEqual(fs.readdirSync(path.join(f.dir, 'files')), []);
-  const db = new Database(path.join(f.dir, 'videos.sqlite')); try { assert.equal(db.prepare('SELECT count(*) AS n FROM videos').get().n, 0); } finally { db.close(); }
+  assert.deepEqual(fs.readdirSync(path.join(f.dir, 'media', 'staging')), []);
+  assert.deepEqual(fs.readdirSync(path.join(f.dir, 'media', 'files')), []);
+  const db = new Database(path.join(f.dir, 'sqlite', 'videos.sqlite')); try { assert.equal(db.prepare('SELECT count(*) AS n FROM videos').get().n, 0); } finally { db.close(); }
 }
 test('configuration fails closed and bounds are exact', () => {
   assert.throws(() => readConfig({}));
@@ -74,7 +76,7 @@ test('liveness and readiness distinguish SQLite storage availability', async t =
   const f = await fixture(t);
   assert.equal((await fetch(`${f.base}/healthz`)).status, 200);
   assert.equal((await fetch(`${f.base}/readyz`)).status, 200);
-  const storage = new Database(path.join(f.dir, 'videos.sqlite'));
+  const storage = new Database(path.join(f.dir, 'sqlite', 'videos.sqlite'));
   try {
     storage.exec('ALTER TABLE credentials RENAME TO unavailable_credentials');
     assert.equal((await fetch(`${f.base}/healthz`)).status, 200);
@@ -88,25 +90,29 @@ test('acceptance Compose keeps readiness and repeatable least-privilege volume i
   const compose = fs.readFileSync('compose.acceptance.yaml', 'utf8');
   assert.match(compose, /cap_drop: \[ALL\]/); assert.match(compose, /cap_add: \[CHOWN\]/);
   assert.ok(!compose.includes('DAC_OVERRIDE')); assert.ok(!compose.includes('chown -R'));
-  assert.match(compose, /chown 0:0 \/var\/lib\/video-up-volume\/data/);
-  assert.match(compose, /chown 10001:10001 \/var\/lib\/video-up-volume\/data/);
+  assert.match(compose, /chown 0:0 \/var\/lib\/video-up-volume/);
+  assert.match(compose, /chown 10001:10001 \/var\/lib\/video-up-volume/);
   const dockerfile = fs.readFileSync('Dockerfile', 'utf8');
   assert.match(dockerfile, /127\.0\.0\.1:3000\/readyz/); assert.ok(!dockerfile.includes('127.0.0.1:3000/healthz'));
 });
 test('offline initialization refuses overwrite and password change is strict and atomic', async t => {
   const f = await fixture(t);
-  const change = (oldPassword, newPassword, extra = {}) => fetch(`${f.base}/admin/password`, { method: 'POST', headers: { Authorization: `Basic ${Buffer.from(`admin:${oldPassword}`).toString('base64')}`, Origin: origin, 'Sec-Fetch-Site': 'same-origin', 'Content-Type': 'application/json', ...extra }, body: JSON.stringify({ newPassword, confirmPassword: newPassword }) });
-  assert.equal((await change(password, 'new-test-password-123456')).status, 200);
-  const old = await fetch(`${f.base}/admin`, { headers: { Authorization: auth } });
-  assert.equal(old.status, 401); assert.match(old.headers.get('www-authenticate'), /^Basic /);
-  assert.equal((await change('new-test-password-123456', 'other-password-123456', { Origin: 'https://evil.example' })).status, 403);
-  assert.equal((await fetch(`${f.base}/admin/password`, { method: 'POST', headers: { Authorization: `Basic ${Buffer.from('admin:new-test-password-123456').toString('base64')}`, Origin: origin, 'Content-Type': 'application/json' }, body: JSON.stringify({ newPassword: 'other-password-123456', confirmPassword: 'other-password-123456' }) })).status, 403);
-  assert.equal((await change('wrong-password-123456', 'other-password-123456')).status, 401);
-  assert.equal((await change('new-test-password-123456', 'short')).status, 400);
-  assert.equal((await change('new-test-password-123456', `valid-password-${'a'.repeat(250)}\u0000`)).status, 400);
-  const huge = await fetch(`${f.base}/admin/password`, { method: 'POST', headers: { Authorization: `Basic ${Buffer.from('admin:new-test-password-123456').toString('base64')}`, Origin: origin, 'Sec-Fetch-Site': 'same-origin', 'Content-Type': 'application/json' }, body: JSON.stringify({ newPassword: 'x'.repeat(5000) }) });
+  const change = (cookie, currentPassword, newPassword, extra = {}) => fetch(`${f.base}/api/admin/password`, { method: 'POST', headers: { Cookie: cookie, Origin: origin, 'Sec-Fetch-Site': 'same-origin', 'Content-Type': 'application/json', ...extra }, body: JSON.stringify({ currentPassword, newPassword }) });
+  assert.equal((await change(f.cookie, password, 'new-test-password-123456')).status, 200);
+  assert.deepEqual(await (await fetch(`${f.base}/api/auth/session`, { headers: { Cookie: f.cookie } })).json(), { authenticated: false });
+  const login = async value => fetch(`${f.base}/api/auth/login`, { method: 'POST', headers: { Origin: origin, 'Sec-Fetch-Site': 'same-origin', 'Content-Type': 'application/json' }, body: JSON.stringify({ password: value }) });
+  const nextCookie = (await login('new-test-password-123456')).headers.get('set-cookie').split(';')[0];
+  assert.equal((await change(nextCookie, 'wrong-password-123456', 'other-password-123456')).status, 401);
+  assert.equal((await change(nextCookie, 'new-test-password-123456', 'short')).status, 400);
+  assert.equal((await change(nextCookie, 'new-test-password-123456', `valid-password-${'a'.repeat(250)}\u0000`)).status, 400);
+  assert.equal((await change(nextCookie, 'new-test-password-123456', 'other-password-123456', { Origin: 'https://evil.example' })).status, 403);
+  assert.equal((await fetch(`${f.base}/api/admin/password`, { method: 'POST', headers: { Cookie: nextCookie, Origin: origin, 'Content-Type': 'application/json' }, body: '{}' })).status, 403);
+  const huge = await fetch(`${f.base}/api/admin/password`, { method: 'POST', headers: { Cookie: nextCookie, Origin: origin, 'Sec-Fetch-Site': 'same-origin', 'Content-Type': 'application/json' }, body: JSON.stringify({ newPassword: 'x'.repeat(5000) }) });
   assert.equal(huge.status, 413);
-  const [first, second] = await Promise.all([change('new-test-password-123456', 'concurrent-password-123456'), change('new-test-password-123456', 'concurrent-password-abcdef')]);
+  const [first, second] = await Promise.all([
+    change(nextCookie, 'new-test-password-123456', 'concurrent-password-123456'),
+    change(nextCookie, 'new-test-password-123456', 'concurrent-password-abcdef')
+  ]);
   assert.deepEqual([first.status, second.status].sort(), [200, 409]);
   await assert.rejects(initializeCredentials(f.dir, 'admin', 'cannot-overwrite-password-123456'));
 });
@@ -115,60 +121,60 @@ test('offline reset replaces only the credential hash after writers are stopped'
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
   await initializeCredentials(dir, 'admin', password);
   await resetCredentials(dir, 'recovered-password-123456');
-  const db = new Database(path.join(dir, 'videos.sqlite'));
+  const db = new Database(path.join(dir, 'sqlite', 'videos.sqlite'));
   const row = db.prepare('SELECT username,password_hash,password_version,changed_at FROM credentials WHERE id=1').get();
   const audit = db.prepare('SELECT action,username,occurred_at FROM credential_audit ORDER BY id').all(); db.close();
   assert.equal(row.username, 'admin'); assert.equal(row.password_version, 2); assert.ok(row.changed_at);
-  assert.match(row.password_hash, /"kdf":"scrypt"/); assert.ok(!row.password_hash.includes('recovered-password-123456'));
+  assert.match(row.password_hash, /^\$argon2id\$/); assert.ok(!row.password_hash.includes('recovered-password-123456'));
   assert.deepEqual(audit.map(({ action, username }) => ({ action, username })), [{ action: 'initialized', username: 'admin' }, { action: 'reset', username: 'admin' }]);
-  assert.equal(await (async () => { const service = createApp(config(dir)); const server = http.createServer(service.app); await new Promise(resolve => server.listen(0, '127.0.0.1', resolve)); const response = await fetch(`http://127.0.0.1:${server.address().port}/admin`, { headers: { Authorization: `Basic ${Buffer.from('admin:recovered-password-123456').toString('base64')}` } }); await new Promise(resolve => server.close(resolve)); service.close(); return response.status; })(), 200);
+  const service = createApp(config(dir)); const server = http.createServer(service.app);
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  try {
+    const response = await fetch(`http://127.0.0.1:${server.address().port}/api/auth/login`, { method: 'POST', headers: { Origin: origin, 'Sec-Fetch-Site': 'same-origin', 'Content-Type': 'application/json' }, body: JSON.stringify({ password: 'recovered-password-123456' }) });
+    assert.equal(response.status, 200);
+  } finally { await new Promise(resolve => server.close(resolve)); service.close(); }
 });
-test('password origin gate rejects before body parsing and cannot lock out valid credentials', async t => {
+test('password origin gate rejects before body parsing and authentication throttles invalid cookies', async t => {
   const f = await fixture(t);
-  const good = (newPassword = 'origin-good-password-123456') => fetch(`${f.base}/admin/password`, { method: 'POST', headers: { Authorization: auth, Origin: origin, 'Sec-Fetch-Site': 'same-origin', 'Content-Type': 'application/json' }, body: JSON.stringify({ newPassword, confirmPassword: newPassword }) });
+  const change = () => fetch(`${f.base}/api/admin/password`, { method: 'POST', headers: { Cookie: f.cookie, Origin: origin, 'Sec-Fetch-Site': 'same-origin', 'Content-Type': 'application/json' }, body: JSON.stringify({ currentPassword: password, newPassword: 'origin-good-password-123456' }) });
   for (let i = 0; i < 10; i++) {
-    const request = http.request(`${f.base}/admin/password`, { method: 'POST', headers: { Authorization: auth, Origin: 'https://evil.example', 'Sec-Fetch-Site': 'cross-site', 'Content-Type': 'application/json', 'Content-Length': '999999' } });
+    const request = http.request(`${f.base}/api/admin/password`, { method: 'POST', headers: { Cookie: f.cookie, Origin: 'https://evil.example', 'Sec-Fetch-Site': 'cross-site', 'Content-Type': 'application/json', 'Content-Length': '999999' } });
     const response = once(request, 'response'); request.write('{');
     const [result] = await response; assert.equal(result.statusCode, 403); result.resume(); request.destroy();
   }
-  assert.equal((await good()).status, 200);
-  const replacementAuth = `Basic ${Buffer.from('admin:origin-good-password-123456').toString('base64')}`;
-  for (let i = 0; i < 10; i++) assert.equal((await fetch(`${f.base}/admin`, { headers: { Authorization: 'Basic bad' } })).status, 401);
-  assert.equal((await fetch(`${f.base}/admin`, { headers: { Authorization: replacementAuth } })).status, 429);
-  const bodyBeforeParser = await fetch(`${f.base}/admin/password`, { method: 'POST', headers: { Authorization: replacementAuth, Origin: 'https://evil.example', 'Content-Type': 'application/json' }, body: JSON.stringify({ newPassword: 'x'.repeat(5000) }) });
+  assert.equal((await change()).status, 200);
+  for (let i = 0; i < 10; i++) assert.equal((await fetch(`${f.base}/api/videos`, { method: 'POST', headers: { Cookie: 'video_up_session=invalid' }, body: new FormData() })).status, 401);
+  const throttled = await fetch(`${f.base}/api/videos`, { method: 'POST', headers: { Cookie: f.cookie }, body: new FormData() });
+  assert.equal(throttled.status, 429);
+  const bodyBeforeParser = await fetch(`${f.base}/api/admin/password`, { method: 'POST', headers: { Cookie: f.cookie, Origin: 'https://evil.example', 'Content-Type': 'application/json' }, body: JSON.stringify({ newPassword: 'x'.repeat(5000) }) });
   assert.equal(bodyBeforeParser.status, 403);
 });
-test('ordinary and encoded admin routes require Basic for GET and HEAD', async t => {
+test('admin login page is public while management APIs require a valid session', async t => {
   const f = await fixture(t);
   for (const route of ['/admin', '/admin.html', '/%61dmin.html', '/admin%2ehtml']) {
-    for (const method of ['GET', 'HEAD']) {
-      const denied = await fetch(`${f.base}${route}`, { method });
-      assert.equal(denied.status, 401, `${method} ${route}`);
-      assert.match(denied.headers.get('www-authenticate'), /^Basic /);
-      assert.equal(denied.headers.get('cache-control'), 'no-store');
-      assert.ok(!(await denied.text()).includes('<form'));
-      const allowed = await fetch(`${f.base}${route}`, { method, headers: { Authorization: auth } });
-      assert.equal(allowed.status, 200, `${method} ${route}`);
-      assert.equal(allowed.headers.get('cache-control'), 'no-store');
-      if (method === 'GET') assert.match(await allowed.text(), /<form id="upload">/);
-      else assert.equal(await allowed.text(), '');
-    }
+    const page = await fetch(`${f.base}${route}`);
+    assert.equal(page.status, 200, `GET ${route}`);
+    assert.equal(page.headers.get('cache-control'), 'no-store');
+    assert.match(await page.text(), /<form id="login-form">/);
   }
+  assert.equal((await fetch(`${f.base}/api/videos`, { method: 'POST', body: new FormData() })).status, 401);
+  assert.equal((await fetch(`${f.base}/api/auth/session`, { method: 'DELETE', headers: { Origin: origin, 'Sec-Fetch-Site': 'same-origin' } })).status, 401);
+  assert.equal((await fetch(`${f.base}/api/admin/password`, { method: 'POST', headers: { Origin: origin, 'Sec-Fetch-Site': 'same-origin', 'Content-Type': 'application/json' }, body: JSON.stringify({ currentPassword: password, newPassword: 'new-test-password-123456' }) })).status, 401);
   assert.equal((await fetch(`${f.base}/views/admin.html`)).status, 404);
   assert.equal((await fetch(`${f.base}/%2561dmin.html`)).status, 404);
 });
 test('multipart uses busboy built-in header bounds, not a configurable pair limit', async t => {
   const f = await fixture(t);
   function multipart(headers) {
-    return Buffer.concat([Buffer.from('--headers\r\nContent-Disposition: form-data; name="video"; filename="sample.mp4"\r\nContent-Type: video/mp4\r\n' + headers + '\r\n'), mp4, Buffer.from('\r\n--headers--\r\n')]);
+    return Buffer.concat([Buffer.from('--headers\r\nContent-Disposition: form-data; name="file"; filename="sample.mp4"\r\nContent-Type: video/mp4\r\n' + headers + '\r\n'), mp4, Buffer.from('\r\n--headers--\r\n')]);
   }
   // busboy 1.6.0 accepts more than fifty part headers within its fixed byte bound.
   const accepted = await upload(f, multipart('X-Test: value\r\n'.repeat(60)), { 'Content-Type': 'multipart/form-data; boundary=headers' });
   assert.equal(accepted.status, 201, await accepted.text());
   const rejected = await upload(f, multipart(`X-Large: ${'x'.repeat(16 * 1024)}\r\n`), { 'Content-Type': 'multipart/form-data; boundary=headers' });
   assert.equal(rejected.status, 400, await rejected.text());
-  assert.deepEqual(fs.readdirSync(path.join(f.dir, 'staging')), []);
-  assert.equal(fs.readdirSync(path.join(f.dir, 'files')).length, 1);
+  assert.deepEqual(fs.readdirSync(path.join(f.dir, 'media', 'staging')), []);
+  assert.equal(fs.readdirSync(path.join(f.dir, 'media', 'files')).length, 1);
   assert.equal((await (await fetch(`${f.base}/api/videos`)).json()).length, 1);
 });
 test('upload parser errors leave the child process healthy and able to upload again', async t => {
@@ -191,10 +197,12 @@ test('upload parser errors leave the child process healthy and able to upload ag
     child.once('exit', code => reject(Error(`Startup exited ${code}: ${stderr}`)));
   });
   const f = { dir, base: `http://127.0.0.1:${port}` };
-  const prefix = '--errors\r\nContent-Disposition: form-data; name="video"; filename="sample.mp4"\r\nContent-Type: video/mp4\r\n';
+  const login = await fetch(`${f.base}/api/auth/login`, { method: 'POST', headers: { Origin: origin, 'Sec-Fetch-Site': 'same-origin', 'Content-Type': 'application/json' }, body: JSON.stringify({ password }) });
+  f.cookie = login.headers.get('set-cookie').split(';')[0];
+  const prefix = '--errors\r\nContent-Disposition: form-data; name="file"; filename="sample.mp4"\r\nContent-Type: video/mp4\r\n';
   const headers = { 'Content-Type': 'multipart/form-data; boundary=errors' };
   // Leave the body open: destroying busboy after its first header error can emit a second error.
-  const oversized = http.request(`${f.base}/api/videos`, { method: 'POST', headers: { ...headers, Authorization: auth, Origin: origin } });
+  const oversized = http.request(`${f.base}/api/videos`, { method: 'POST', headers: { ...headers, Cookie: f.cookie, Origin: origin } });
   oversized.on('error', () => {});
   const oversizedResponse = once(oversized, 'response');
   oversized.write(`${prefix}X-Large: ${'x'.repeat(16 * 1024)}`);
@@ -224,7 +232,7 @@ test('upload parser errors leave the child process healthy and able to upload ag
   assert.equal(invalid.status, 415);
   assert.equal((await fetch(`${f.base}/healthz`)).status, 200);
   clean(f);
-  const interrupted = http.request(`${f.base}/api/videos`, { method: 'POST', headers: { ...headers, Authorization: auth, Origin: origin } });
+  const interrupted = http.request(`${f.base}/api/videos`, { method: 'POST', headers: { ...headers, Cookie: f.cookie, Origin: origin } });
   interrupted.on('error', () => {});
   interrupted.write(`${prefix}\r\n`);
   interrupted.write(mp4);
@@ -244,10 +252,10 @@ test('upload parser errors leave the child process healthy and able to upload ag
 test('public list, authenticated upload, public range and download, restart and duplicate filenames', async t => {
   const f = await fixture(t);
   assert.deepEqual(await (await fetch(`${f.base}/api/videos`)).json(), []);
-  assert.equal((await fetch(`${f.base}/admin`)).status, 401);
-  assert.equal((await fetch(`${f.base}/admin.html`)).status, 401);
-  assert.equal((await upload(f, form(), { Authorization: 'Basic bad' })).status, 401);
-  assert.equal((await upload(f, form(), { Origin: 'https://evil.example' })).status, 403);
+  assert.equal((await fetch(`${f.base}/admin`)).status, 200);
+  assert.equal((await fetch(`${f.base}/admin.html`)).status, 200);
+  assert.equal((await fetch(`${f.base}/api/videos`, { method: 'POST', headers: { Cookie: 'video_up_session=invalid', Origin: origin } })).status, 401);
+  assert.equal((await fetch(`${f.base}/api/videos`, { method: 'POST', headers: { Cookie: f.cookie, Origin: 'https://evil.example' } })).status, 403);
   const result = await upload(f);
   assert.equal(result.status, 201, await result.clone().text());
   const video = await result.json();
@@ -277,57 +285,59 @@ test('exact byte limit, one-byte excess and invalid content clean up', async t =
   for (const [body, status] of [[form(Buffer.concat([mp4,Buffer.from([1])])),413], [form(Buffer.alloc(40)),415], [form(mp4,'bad.exe'),415], [form(mp4,'../bad.mp4'),415], [form(mp4,'a.mp4','text/plain'),415]]) {
     const r = await upload(f,body); assert.equal(r.status,status,await r.text()); clean(f);
   }
-  const extra = form(); extra.append('video',new Blob([mp4],{type:'video/mp4'}),'b.mp4');
+  const extra = form(); extra.append('file',new Blob([mp4],{type:'video/mp4'}),'b.mp4');
   assert.equal((await upload(f,extra)).status,400); clean(f);
   const r=await upload(f); assert.equal(r.status,201,await r.text());
 });
 test('disk full, publish failure and low free space preserve no partial publication', async t => {
   for (const mode of ['disk','publish','free']) await t.test(mode, async t => {
     const hooks = mode === 'disk' ? {createWriteStream(){ const stream = fs.createWriteStream(os.devNull); queueMicrotask(() => stream.destroy(Object.assign(Error('disk'),{code:'ENOSPC'}))); return stream; }} : mode === 'publish' ? {beforePublish(){throw Error('injected');}} : {statfs(){return {bavail:0,bsize:4096};}};
-    const f=await fixture(t,undefined,hooks); const r=await upload(f); assert.equal(r.status,mode==='publish'?500:507,await r.text()); clean(f);
+    const f=await fixture(t,undefined,mode === 'free' ? {statfs(dir){assert.equal(dir,f.conf.mediaDir);return {bavail:0,bsize:4096};}} : hooks); const r=await upload(f); assert.equal(r.status,mode==='publish'?500:507,await r.text()); clean(f);
   });
 });
 test('aborted and timed out upload cleanup, single upload concurrency', async t => {
   const f=await fixture(t,{UPLOAD_TIMEOUT_MS:'200'});
-  const request=http.request(`${f.base}/api/videos`,{method:'POST',headers:{Authorization:auth,Origin:origin,'Content-Type':'multipart/form-data; boundary=x'}});
+  const request=http.request(`${f.base}/api/videos`,{method:'POST',headers:{Cookie:f.cookie,Origin:origin,'Content-Type':'multipart/form-data; boundary=x'}});
   request.on('error',()=>{});
-  request.write('--x\r\nContent-Disposition: form-data; name="video"; filename="a.mp4"\r\nContent-Type: video/mp4\r\n\r\n'); request.write(mp4);
+  request.write('--x\r\nContent-Disposition: form-data; name="file"; filename="a.mp4"\r\nContent-Type: video/mp4\r\n\r\n'); request.write(mp4);
   await new Promise(resolve=>setTimeout(resolve,40));
-  assert.equal((await upload(f)).status,409);
+  const concurrent = http.request(`${f.base}/api/videos`, { method: 'POST', headers: { Cookie: f.cookie, Origin: origin } });
+  const concurrentResponse = once(concurrent, 'response'); concurrent.end();
+  const [busy] = await concurrentResponse; assert.equal(busy.statusCode,409); busy.resume();
   request.destroy();
   await new Promise(resolve=>setTimeout(resolve,80)); clean(f);
-  const timed=http.request(`${f.base}/api/videos`,{method:'POST',headers:{Authorization:auth,Origin:origin,'Content-Type':'multipart/form-data; boundary=x'}});
+  const timed=http.request(`${f.base}/api/videos`,{method:'POST',headers:{Cookie:f.cookie,Origin:origin,'Content-Type':'multipart/form-data; boundary=x'}});
   timed.on('error',()=>{});
   const responsePromise=once(timed,'response');
-  timed.write('--x\r\nContent-Disposition: form-data; name="video"; filename="a.mp4"\r\nContent-Type: video/mp4\r\n\r\n'); timed.write(mp4);
+  timed.write('--x\r\nContent-Disposition: form-data; name="file"; filename="a.mp4"\r\nContent-Type: video/mp4\r\n\r\n'); timed.write(mp4);
   const [response]=await responsePromise; assert.equal(response.statusCode,408); response.resume(); timed.destroy();
   await new Promise(resolve=>setTimeout(resolve,40)); clean(f);
 });
 test('startup clears known crash leftovers and refuses second instance', async t => {
   const dir=fs.mkdtempSync(path.join(os.tmpdir(),'video-up-recovery-')); t.after(()=>fs.rmSync(dir,{recursive:true,force:true}));
   const conf=config(dir); await initializeCredentials(dir, 'admin', password); const first=createApp(conf); assert.throws(()=>createApp(conf)); first.close();
-  const id=randomUUID(); const db=new Database(path.join(dir,'videos.sqlite'));
+  const id=randomUUID(); const db=new Database(path.join(dir,'sqlite','videos.sqlite'));
   db.prepare("INSERT INTO videos(id,name,ext,size,created_at,state) VALUES (?,?,'mp4',0,?,'uploading')").run(id,'a.mp4',new Date().toISOString());db.close();
-  fs.writeFileSync(path.join(dir,'files',`${id}.mp4`),mp4);fs.writeFileSync(path.join(dir,'staging',`${id}.part`),mp4);
+  fs.writeFileSync(path.join(dir,'media','files',`${id}.mp4`),mp4);fs.writeFileSync(path.join(dir,'media','staging',`${id}.part`),mp4);
   const service=createApp(conf);service.close(); clean({dir});
 });
 test('chunked request, WebM, malformed multipart and authentication throttle', async t => {
   const f=await fixture(t);
   const webm=Buffer.concat([Buffer.from([0x1a,0x45,0xdf,0xa3]),Buffer.alloc(32)]);
   const boundary='chunked-test';
-  const body=Buffer.concat([Buffer.from(`--${boundary}\r\nContent-Disposition: form-data; name="video"; filename="测试.webm"\r\nContent-Type: video/webm\r\n\r\n`),webm,Buffer.from(`\r\n--${boundary}--\r\n`)]);
-  const request=http.request(`${f.base}/api/videos`,{method:'POST',headers:{Authorization:auth,Origin:origin,'Content-Type':`multipart/form-data; boundary=${boundary}`}});
+  const body=Buffer.concat([Buffer.from(`--${boundary}\r\nContent-Disposition: form-data; name="file"; filename="测试.webm"\r\nContent-Type: video/webm\r\n\r\n`),webm,Buffer.from(`\r\n--${boundary}--\r\n`)]);
+  const request=http.request(`${f.base}/api/videos`,{method:'POST',headers:{Cookie:f.cookie,Origin:origin,'Content-Type':`multipart/form-data; boundary=${boundary}`}});
   const responsePromise=once(request,'response');
   request.write(body.subarray(0,80)); request.end(body.subarray(80));
   const [response]=await responsePromise;response.resume();assert.equal(response.statusCode,201);
   const rows=await(await fetch(`${f.base}/api/videos`)).json(); assert.equal(rows[0].name,'测试.webm');
-  const malformed=await fetch(`${f.base}/api/videos`,{method:'POST',headers:{Authorization:auth,Origin:origin},body:'not multipart'});
+  const malformed=await fetch(`${f.base}/api/videos`,{method:'POST',headers:{Cookie:f.cookie,Origin:origin},body:'not multipart'});
   assert.equal(malformed.status,400);
-  const truncated=await fetch(`${f.base}/api/videos`,{method:'POST',headers:{Authorization:auth,Origin:origin,'Content-Type':'multipart/form-data; boundary=x'},body:'--x\r\nbroken'});
+  const truncated=await fetch(`${f.base}/api/videos`,{method:'POST',headers:{Cookie:f.cookie,Origin:origin,'Content-Type':'multipart/form-data; boundary=x'},body:'--x\r\nbroken'});
   assert.equal(truncated.status,400);
-  assert.deepEqual(fs.readdirSync(path.join(f.dir,'staging')),[]);
-  for(let i=0;i<10;i++) assert.equal((await fetch(`${f.base}/admin`)).status,401);
-  assert.equal((await fetch(`${f.base}/admin`,{headers:{Authorization:auth}})).status,429);
+  assert.deepEqual(fs.readdirSync(path.join(f.dir,'media','staging')),[]);
+  for(let i=0;i<10;i++) assert.equal((await fetch(`${f.base}/api/videos`,{method:'POST',body:new FormData()})).status,401);
+  assert.equal((await fetch(`${f.base}/api/videos`,{method:'POST',headers:{Cookie:f.cookie},body:new FormData()})).status,429);
   assert.equal((await fetch(`${f.base}/api/videos`)).status,200);
 });
 test('real process death after file publication is recovered on restart', async t => {
@@ -341,9 +351,12 @@ test('real process death after file publication is recovered on restart', async 
   t.after(()=>{if(child.exitCode===null)child.kill();});
   const exited=once(child,'exit');
   const port=await new Promise((resolve,reject)=>{child.stdout.once('data',data=>resolve(Number(data.toString().trim())));child.once('error',reject);child.stderr.once('data',data=>reject(Error(data.toString())));});
-  await assert.rejects(upload({base:`http://127.0.0.1:${port}`}));
+  const crashBase = `http://127.0.0.1:${port}`;
+  const login = await fetch(`${crashBase}/api/auth/login`, { method: 'POST', headers: { Origin: origin, 'Sec-Fetch-Site': 'same-origin', 'Content-Type': 'application/json' }, body: JSON.stringify({ password }) });
+  const cookie = login.headers.get('set-cookie').split(';')[0];
+  await assert.rejects(upload({base: crashBase, cookie}));
   assert.equal((await exited)[0],77);
-  assert.equal(fs.readdirSync(path.join(dir,'files')).length,1);
+  assert.equal(fs.readdirSync(path.join(dir,'media','files')).length,1);
   const service=createApp(conf);service.close();clean({dir});
 });
 test('exclusive publication collision preserves preexisting file and missing ready data fails closed', async t => {
@@ -357,11 +370,72 @@ test('exclusive publication collision preserves preexisting file and missing rea
   assert.equal((await upload(f)).status,500);
   assert.equal(fs.readFileSync(collision,'utf8'),'preexisting-do-not-overwrite');
   assert.deepEqual(await(await fetch(`${f.base}/api/videos`)).json(),[]);
-  assert.deepEqual(fs.readdirSync(path.join(f.dir,'staging')),[]);
+  assert.deepEqual(fs.readdirSync(path.join(f.dir,'media','staging')),[]);
   const dir=fs.mkdtempSync(path.join(os.tmpdir(),'video-up-missing-'));
   t.after(()=>fs.rmSync(dir,{recursive:true,force:true}));
   const conf=config(dir);await initializeCredentials(dir, 'admin', password);const service=createApp(conf);service.close();
-  const db=new Database(path.join(dir,'videos.sqlite'));
+  const db=new Database(path.join(dir,'sqlite','videos.sqlite'));
   db.prepare("INSERT INTO videos(id,name,ext,size,created_at,state) VALUES (?,?,'mp4',64,?,'ready')").run(randomUUID(),'lost.mp4',new Date().toISOString());db.close();
   assert.throws(()=>createApp(conf),/Published file missing/);
+});
+
+test('old video schema migrates additively and generation exposes cover and duration', async t => {
+  const started = [];
+  const f = await fixture(t, undefined, { async processMedia({ temp }) { fs.writeFileSync(temp, 'jpeg-test'); return { duration: 12.5, cover: temp }; } });
+  const response = await upload(f);
+  assert.equal(response.status, 201);
+  const { id } = await response.json();
+  for (let i = 0; i < 100; i++) {
+    const row = (await (await fetch(`${f.base}/api/videos`)).json())[0];
+    if (row?.coverStatus === 'ready') {
+      assert.equal(row.durationSeconds, 12.5);
+      assert.equal(row.coverUrl, `/api/videos/${id}/cover`);
+      const anonymousCover = await fetch(`${f.base}${row.coverUrl}`);
+      const anonymousVideo = await fetch(`${f.base}/api/videos/${id}/stream`);
+      assert.equal(anonymousCover.status, anonymousVideo.status);
+      assert.equal(anonymousCover.status, 200);
+      assert.equal((await fetch(`${f.base}${row.coverUrl}`, { headers: { Cookie: f.cookie } })).status, 200);
+      assert.equal((await fetch(`${f.base}/api/videos/${id}/stream`, { headers: { Cookie: f.cookie } })).status, 200);
+      return;
+    }
+    await new Promise(resolve => setTimeout(resolve, 10));
+  }
+  assert.fail(`cover generation did not complete: ${JSON.stringify(started)}`);
+});
+
+test('generation failure is terminal, delete is authenticated and source guarded, and deletion wins races', async t => {
+  let started;
+  let release;
+  const entered = new Promise(resolve => { started = resolve; });
+  const gate = new Promise(resolve => { release = resolve; });
+  const f = await fixture(t, undefined, { async processMedia({ temp }) { started(); await gate; fs.writeFileSync(temp, 'jpeg-test'); return { duration: 2, cover: temp }; } });
+  const response = await upload(f);
+  const { id } = await response.json();
+  await entered;
+  assert.equal((await fetch(`${f.base}/api/videos/${id}`, { method: 'DELETE' })).status, 401);
+  assert.equal((await fetch(`${f.base}/api/videos/not-an-id`, { method: 'DELETE', headers: { Cookie: f.cookie, Origin: origin, 'Sec-Fetch-Site': 'same-origin' } })).status, 404);
+  assert.equal((await fetch(`${f.base}/api/videos/${id}`, { method: 'DELETE', headers: { Cookie: f.cookie, Origin: 'https://evil.example', 'Sec-Fetch-Site': 'cross-site' } })).status, 403);
+  const deleted = await fetch(`${f.base}/api/videos/${id}`, { method: 'DELETE', headers: { Cookie: f.cookie, Origin: origin, 'Sec-Fetch-Site': 'same-origin' } });
+  assert.equal(deleted.status, 204);
+  release();
+  await new Promise(resolve => setTimeout(resolve, 30));
+  assert.deepEqual(await (await fetch(`${f.base}/api/videos`)).json(), []);
+  assert.equal(fs.existsSync(path.join(f.dir, 'media', 'covers', `${id}.jpg`)), false);
+  assert.equal(fs.existsSync(path.join(f.dir, 'media', 'files', `${id}.mp4`)), false);
+});
+
+test('processing failures persist a terminal failed state with null cover URL and duration', async t => {
+  const f = await fixture(t, undefined, { async processMedia() { throw Error('decoder rejected input'); } });
+  const response = await upload(f);
+  const { id } = await response.json();
+  for (let i = 0; i < 100; i++) {
+    const row = (await (await fetch(`${f.base}/api/videos`)).json())[0];
+    if (row?.coverStatus === 'failed') {
+      assert.equal(row.coverUrl, null);
+      assert.equal(row.durationSeconds, null);
+      return;
+    }
+    await new Promise(resolve => setTimeout(resolve, 10));
+  }
+  assert.fail(`processing did not settle for ${id}`);
 });

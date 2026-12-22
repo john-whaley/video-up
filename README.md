@@ -2,11 +2,11 @@
 
 ## Credential storage and containers
 
-Administrator credentials are no longer loaded from environment variables. Before the first
-network-visible start, stop all writers and run `npm run credentials -- initialize /absolute/DATA_DIR`
-from an attached TTY; it reads the username and password without placing a secret in argv,
-environment, or logs and refuses an initialized instance. Lost-password recovery requires the
-same stopped/audited state and `npm run credentials -- reset /absolute/DATA_DIR`. Details of
+Administrator credentials are never loaded from environment variables. Before the first
+network-visible start, stop all writers and run `INITIAL_PASSWORD_FILE=/run/secrets/video-up-password npm run credentials -- initialize /absolute/DATA_DIR`
+from an attached TTY; the password comes from a private external secret file and the tool prompts
+for the username. Lost-password recovery requires the same stopped/audited state and a replacement
+secret file with `npm run credentials -- reset /absolute/DATA_DIR`. Details of
 password change, offline recovery, Docker acceptance, backup, restore, upgrade, and rollback are in
 [`docs/PASSWORD_DOCKER.md`](docs/PASSWORD_DOCKER.md). Do not add `ADMIN_USERNAME` or
 `ADMIN_PASSWORD` back to `.env` or Compose.
@@ -24,7 +24,7 @@ mapping, so those commands bypass this deployment contract. Verify with
 `docker compose -f compose.acceptance.yaml config`, `docker port <container>`, and
 `ss -ltnp` that only loopback owns host port 3000 and that Nginx is the public listener.
 
-简单的单管理员视频站：公开视频列表、浏览器播放和拖动、原文件下载；管理员通过 HTTP Basic 上传并查看进度。视频流式写入和读取，元数据保存在 SQLite。无转码、多用户、评论、前端构建链或外部数据库服务。
+简单的单管理员视频站：公开视频列表、浏览器播放和拖动、原文件下载；管理员通过 12 小时安全 Cookie 会话上传。视频流式写入和读取，元数据保存在 SQLite。无转码、多用户、评论、前端构建链或外部数据库服务。
 
 ## 本地运行
 
@@ -38,16 +38,16 @@ npm start
 npm test
 ```
 
-Windows PowerShell 使用 `Copy-Item .env.example .env`。本地测试设置 `DATA_DIR=D:/MyProjects/video-up/data`（Linux 可用绝对路径）和 `PUBLIC_ORIGIN=http://127.0.0.1:3000`，然后在不对公网开放且服务停止时通过离线 TTY 工具初始化凭据；访问 `http://127.0.0.1:3000`。非绝对数据路径、非本机 HTTP Origin、未初始化凭据和不合法配置均拒绝启动。不要在命令参数、截图或日志中暴露真实凭据；`.env` 和数据目录不入 Git。
+Windows PowerShell 使用 `Copy-Item .env.example .env`。本地测试把 `SQLITE_DIR` 和 `MEDIA_DIR` 设置为不同的绝对路径，并把 `PUBLIC_ORIGIN` 设为 `http://127.0.0.1:3000`；访问该地址。本机 HTTP 使用不带 Secure 属性的 HttpOnly SameSite=Lax Cookie，生产 HTTPS 始终设置 Secure。凭据命令沿用 `DATA_DIR` 参数作为迁移根目录，并读取环境中的 `SQLITE_DIR`/`MEDIA_DIR`；未设置新变量时兼容旧 `DATA_DIR` 布局。上传余量检查按 `MEDIA_DIR` 所在文件系统计算。非绝对路径、非本机 HTTP Origin、未初始化凭据和不合法配置均拒绝启动。不要在命令参数、截图或日志中暴露真实凭据；`.env` 和数据目录不入 Git。
 
 原生扩展 `better-sqlite3` 必须按目标操作系统和 CPU 架构安装；不要把 Windows 的 node_modules 复制到 Linux。若目标没有预编译包，需要 Python 3 和 C/C++ 编译工具。依赖许可证及来源见 [THIRD_PARTY.md](THIRD_PARTY.md)。
 
 ## 使用与限制
 
-- `/` 公开列表；`/watch/:id` 播放；`/media/:id` 媒体流；`/download/:id` 原件下载；`/admin` 上传。所有 ready 视频对所有人公开，ID 不是访问控制。
-- 管理页弹出浏览器 Basic 凭据框。浏览器可能缓存凭据；没有可靠的跨浏览器 Basic 登出功能，用完关闭专用浏览器会话。生产环境只能通过 HTTPS 访问，后端只监听 loopback，并由反代提供 TLS。
-- 每次 POST `/api/videos` 需要 Basic 和与 `PUBLIC_ORIGIN` **完全一致**的 `Origin`，表单只有一个名为 `video` 的文件字段。客户端脚本如需上传也必须设置 Origin。凭据错误累计 10 次后，该实例所有管理认证暂停最多 60 秒；此限制不信任转发 IP，适合单管理员，可能被攻击者用于短暂阻断管理。
-- 管理 HTML 位于静态目录之外，只通过鉴权路由发送；普通路径与编码路径（如 `/%61dmin.html`、`/admin%2ehtml`）同样需要 Basic。multipart 部分头依赖 busboy 1.6.0 内建的 16 KiB 字节上限及固定 2000 对计数阈值（阈值后的头不再保留，并非按对数拒绝整个请求）；不承诺可配置的更低头对数限制。
+- `/` 公开列表；`GET /api/videos/:id/stream` 播放；`GET /api/videos/:id/download` 原件下载；所有 ready 视频对所有人公开，ID 不是访问控制。
+- `POST /api/auth/login` 接收 `{password}` 并设置 12 小时 HttpOnly SameSite=Lax 会话 Cookie（HTTPS 下带 Secure）；`GET /api/auth/session` 使用会话 Cookie 返回 `200 {"authenticated":true}`，无效或过期会话返回 `401 {"authenticated":false}`，均禁用缓存；`DELETE /api/auth/session` 注销；`POST /api/admin/password` 接收 `{currentPassword,newPassword}` 并撤销所有会话。管理写请求要求匹配 `PUBLIC_ORIGIN` 的 Origin。
+- `POST /api/videos` 需要会话，multipart 表单只有一个名为 `file` 的文件字段。登录失败累计 10 次后，该实例所有登录暂停最多 60 秒。
+- 管理 HTML 位于静态目录之外，只通过鉴权路由发送；普通路径与编码路径（如 `/%61dmin.html`、`/admin%2ehtml`）同样需要有效会话 Cookie。multipart 部分头依赖 busboy 1.6.0 内建的 16 KiB 字节上限及固定 2000 对计数阈值（阈值后的头不再保留，并非按对数拒绝整个请求）；不承诺可配置的更低头对数限制。
 - MP4/WebM，扩展名与 MIME `video/mp4`、`video/webm` 必须匹配；拒绝带目录分隔符或控制字符的文件名。服务端检查有限容器头，不深度解析或保证内容有效。原名仅用于显示/下载，磁盘使用 UUID 唯一名，永不按客户端路径写入，也不覆盖同名视频。
 - 推荐 **MP4 / H.264 / AAC**；WebM / VP8 或 VP9 / Opus 的支持取决于浏览器和系统。HEVC 等不保证可播放。MP4/WebM 容器和 MIME 通过校验不代表编码兼容。MP4 索引位置会影响起播速度。无自动转码、修复、缩略图或编码探测；播放失败可下载原件。
 - 默认单文件最多 **2147483648 字节（2 GiB）**，超出即失败；总 multipart 请求最多为文件上限 + 65536 字节。一次只处理一个上传，其他已认证上传返回 409。无断点续传，断开需重新上传；100% 上传进度只表示浏览器已发送，收到 201 才算保存成功。网络断开时先检查列表，避免重复上传。
@@ -58,7 +58,7 @@ Windows PowerShell 使用 `Copy-Item .env.example .env`。本地测试设置 `DA
 
 ## 持久化和恢复
 
-`DATA_DIR/videos.sqlite` 存 ID、原名、类型、大小、创建时间和状态；`staging/UUID.part` 保存上传中数据，`files/UUID.ext` 保存原件。先插入 uploading 记录、独占创建临时文件、流式写入、文件 fsync，再用同盘独占硬链接发布（已存在则失败，不覆盖），移除临时名，Linux 上 fsync 目录，最后 SQLite FULL 同步提交 ready 状态。公开端只读 ready 记录。
+`SQLITE_DIR/videos.sqlite` 存 ID、原名、类型、大小、创建时间和状态；`MEDIA_DIR/staging/UUID.part` 保存上传中数据，`MEDIA_DIR/files/UUID.ext` 保存原件。先插入 uploading 记录、独占创建临时文件、流式写入、文件 fsync，再用同盘独占硬链接发布（已存在则失败，不覆盖），移除临时名，Linux 上 fsync 目录，最后 SQLite FULL 同步提交 ready 状态。公开端只读 ready 记录。
 
 这不是跨数据库/文件系统的单一事务。崩溃窗口通过恢复处理：启动删除 uploading 记录对应的自有临时/最终文件及符合 UUID 格式的 staging 残留；保留未知文件，不扫描或删除其他文件。ready 文件缺失、类型异常或大小不符会拒绝启动，避免悄悄丢数据，需从一致备份恢复。硬链接要求 staging/files 同一文件系统且支持 link；不允许拆成两个挂载点。断电持久性仍依赖操作系统、磁盘和文件系统正确执行 fsync。
 
@@ -68,9 +68,9 @@ Windows PowerShell 使用 `Copy-Item .env.example .env`。本地测试设置 `DA
 |---|---|
 |LISTEN_MODE|默认 `loopback` 固定绑定 `127.0.0.1`；仅审核过的容器使用 `container`，固定绑定容器内 `0.0.0.0`；不支持任意 HOST 地址|
 |PORT|3000|
-|DATA_DIR|必须提供绝对路径，VPS `/var/lib/video-up`|
+|SQLITE_DIR / MEDIA_DIR|必须是不同的绝对路径，VPS 分别为 `/var/lib/video-up/sqlite` 和 `/var/lib/video-up/media`；旧 `DATA_DIR` 自动映射至这两个子目录|
 |PUBLIC_ORIGIN|必须提供，如 `https://videos.example.com`；无尾部 `/`，必须与浏览器 Origin 一致|
-|凭据|不使用环境变量；停止服务后由附接 TTY 执行 `npm run credentials -- initialize DATA_DIR`，丢失密码使用 `reset DATA_DIR`|
+|凭据|不使用环境变量；停止服务后由附接 TTY 执行 `npm run credentials -- initialize DATA_DIR`，丢失密码使用 `reset DATA_DIR`；命令读取 `SQLITE_DIR`/`MEDIA_DIR` 并与服务定位同一数据库|
 |健康检查|`/healthz` 仅表示 Node 进程存活；`/readyz` 额外执行 SQLite 最小只读查询，存储不可用时返回 503|
 |MAX_UPLOAD_BYTES|2147483648；可缩小，不可增大|
 |UPLOAD_TIMEOUT_MS|3600000；100–86400000 毫秒；改变后同步评估反代及前端 1 小时超时|
